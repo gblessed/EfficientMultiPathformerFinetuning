@@ -1,0 +1,13 @@
+# Ignore model checkpoints, logs, and large data folders
+checkpoints2/
+checkpoints20M/
+checkpoints_channel/
+deepmimo_scenarios/
+wandb/
+logs/
+__pycache__/
+# Ignore model/data binary files
+*.mat
+*.pth
+*.pt
+*.zip
