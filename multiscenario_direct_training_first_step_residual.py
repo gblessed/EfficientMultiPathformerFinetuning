@@ -618,7 +618,11 @@ def resolve_scenarios(args):
 def load_best_checkpoint(model, checkpoint_path):
     if not os.path.exists(checkpoint_path):
         return None, None
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    # Deserialize on the CPU.  Training checkpoints also contain AdamW state,
+    # which is much larger than the model state and is not needed here.  Loading
+    # the whole payload directly onto the GPU can cause a transient OOM when
+    # several completed runs enter evaluation at the same time.
+    checkpoint = torch.load(checkpoint_path, map_location="cpu")
     model.load_state_dict(checkpoint["model_state_dict"])
     return checkpoint["epoch"], checkpoint["best_val_loss"]
 
