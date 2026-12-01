@@ -1,8 +1,10 @@
 """Local equivalent of ``colab_runner_parallel.ipynb``.
 
 The script downloads the pretrained checkpoint and DeepMIMO scenario once,
-launches the four diagnostic selectors in parallel for each seed, and merges
-their one-row CSV outputs. Use ``--smoke`` for one train/evaluation batch.
+launches the requested selectors for each seed, and merges their one-row CSV
+outputs. Use ``--smoke`` for one train/evaluation batch. Contextual facility
+location should normally be run sequentially because embedding extraction and
+similarity-graph construction use the GPU before fine-tuning.
 """
 
 from __future__ import annotations
@@ -261,7 +263,7 @@ def merge_and_plot(args: argparse.Namespace, run_csvs: list[Path]) -> Path:
         if len(metrics) == 1:
             axes = [axes]
         labels = {"delay_mae": "Delay MAE (us)", "power_mae": "Power MAE (dB)"}
-        colors = ["#d62728", "#7f7f7f", "#1f77b4", "#2ca02c"]
+        colors = ["#d62728", "#7f7f7f", "#1f77b4", "#2ca02c", "#9467bd"]
         for axis, metric in zip(axes, metrics):
             means = summary[(metric, "mean")]
             stds = summary[(metric, "std")].fillna(0.0)

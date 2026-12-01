@@ -1,17 +1,20 @@
-"""Reproducible label-free user-selection baselines.
+"""Reproducible user-selection methods.
 
-All selectors operate only on receiver coordinates, transmitter coordinates,
-or pre-acquisition scene features. They never inspect multipath targets,
-interaction labels, or LoS state.
+The four diagnostic selectors operate only on receiver/transmitter coordinates
+or pre-acquisition scene features. Contextual facility location consumes
+embeddings prepared separately under the experiment's available-codebook
+assumption.
 """
 
 from __future__ import annotations
 
+import heapq
 import json
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+import torch
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset
@@ -22,6 +25,7 @@ SELECTION_STRATEGIES = (
     "random",
     "spatial_coverage",
     "environmental_coverage",
+    "contextual_facility_location",
 )
 
 
@@ -177,9 +181,13 @@ def _select_single_pool(
     budget,
     seed,
     environment_features=None,
+    contextual_features=None,
     pca_variance=0.95,
+    facility_neighbors=128,
+    facility_query_batch_size=512,
+    facility_device=None,
 ):
-    """Run one of the four diagnostic selectors on a single-TX candidate pool."""
+    """Run one selector on a single-transmitter candidate pool."""
     rng = np.random.default_rng(seed)
     metadata = {}
 
@@ -192,7 +200,7 @@ def _select_single_pool(
         metadata["anchor_index"] = anchor
     elif strategy == "spatial_coverage":
         selected = _farthest_point_indices(positions, budget, seed)
-    else:
+    elif strategy == "environmental_coverage":
         if environment_features is None:
             raise ValueError("environment_features are required for environmental_coverage")
         transformed, feature_metadata = standardize_environment_features(
@@ -203,6 +211,21 @@ def _select_single_pool(
             raise ValueError("environment features and receiver positions have different lengths")
         selected = _farthest_point_indices(transformed, budget, seed)
         metadata.update(feature_metadata)
+    elif strategy == "contextual_facility_location":
+        if contextual_features is None:
+            raise ValueError(
+                "contextual_features are required for contextual_facility_location"
+            )
+        selected, facility_metadata = _sparse_facility_location_indices(
+            contextual_features,
+            budget,
+            n_neighbors=facility_neighbors,
+            query_batch_size=facility_query_batch_size,
+            device=facility_device,
+        )
+        metadata.update(facility_metadata)
+    else:
+        raise ValueError(f"unsupported strategy: {strategy}")
 
     return np.asarray(selected, dtype=np.int64), metadata
 
@@ -213,10 +236,14 @@ def select_user_indices(
     budget,
     seed=42,
     environment_features=None,
+    contextual_features=None,
     pca_variance=0.95,
     transmitter_positions=None,
+    facility_neighbors=128,
+    facility_query_batch_size=512,
+    facility_device=None,
 ):
-    """Select candidate-local indices using one of four diagnostic baselines.
+    """Select candidate-local indices using a diagnostic or contextual method.
 
     When ``transmitter_positions`` contains multiple unique transmitters, the
     budget is allocated proportionally across transmitters and each transmitter
@@ -243,7 +270,11 @@ def select_user_indices(
             budget,
             seed=seed,
             environment_features=environment_features,
+            contextual_features=contextual_features,
             pca_variance=pca_variance,
+            facility_neighbors=facility_neighbors,
+            facility_query_batch_size=facility_query_batch_size,
+            facility_device=facility_device,
         )
 
     group_sizes = [len(indices) for _, indices in groups]
@@ -257,13 +288,22 @@ def select_user_indices(
             continue
         child_seed = int(child_ss.generate_state(1)[0])
         group_env = environment_features[group_indices] if environment_features is not None else None
+        group_context = (
+            contextual_features[group_indices]
+            if contextual_features is not None
+            else None
+        )
         local_sel, group_meta = _select_single_pool(
             strategy,
             positions[group_indices],
             group_budget,
             seed=child_seed,
             environment_features=group_env,
+            contextual_features=group_context,
             pca_variance=pca_variance,
+            facility_neighbors=facility_neighbors,
+            facility_query_batch_size=facility_query_batch_size,
+            facility_device=facility_device,
         )
         global_sel = group_indices[local_sel]
         selected_parts.append(global_sel)
@@ -282,6 +322,113 @@ def select_user_indices(
         "selection_scope": "per_transmitter_proportional",
         "num_transmitters": int(len(groups)),
         "per_tx_selection": per_tx_meta,
+    }
+    return selected, metadata
+
+
+def _sparse_facility_location_indices(
+    features,
+    budget,
+    *,
+    n_neighbors=128,
+    query_batch_size=512,
+    device=None,
+):
+    """Greedily maximize facility location on a sparse cosine k-NN graph.
+
+    The dense user-by-user similarity matrix is never materialized. Each user
+    is connected to its ``k`` most similar possible facilities, and greedy
+    selection maximizes ``sum_i max_{j in S} similarity(i, j)`` on that graph.
+    """
+    values = _validate_features(features, "contextual features")
+    if not 1 <= budget <= len(values):
+        raise ValueError(f"budget must lie in [1, {len(values)}]")
+    if n_neighbors < 1:
+        raise ValueError("n_neighbors must be at least 1")
+    if query_batch_size < 1:
+        raise ValueError("query_batch_size must be at least 1")
+
+    norms = np.linalg.norm(values, axis=1, keepdims=True)
+    normalized = values / np.maximum(norms, 1e-8)
+    torch_device = torch.device(
+        device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    database = torch.from_numpy(normalized).to(torch_device)
+    k = min(int(n_neighbors), len(values))
+    neighbor_parts = []
+    similarity_parts = []
+    with torch.inference_mode():
+        for start in range(0, len(values), query_batch_size):
+            query = database[start : start + query_batch_size]
+            cosine = query @ database.T
+            similarities, neighbors = torch.topk(
+                cosine, k=k, dim=1, largest=True, sorted=True
+            )
+            # Cosine lies in [-1, 1]; map it to a nonnegative submodular
+            # similarity while preserving neighbor ordering.
+            similarities = ((similarities + 1.0) * 0.5).clamp_(0.0, 1.0)
+            neighbor_parts.append(neighbors.cpu().numpy().astype(np.int32))
+            similarity_parts.append(similarities.cpu().numpy().astype(np.float32))
+    del database
+
+    neighbors = np.concatenate(neighbor_parts, axis=0)
+    similarities = np.concatenate(similarity_parts, axis=0)
+    covered = np.zeros(len(values), dtype=np.float64)
+    selected = np.empty(budget, dtype=np.int64)
+    unavailable = np.zeros(len(values), dtype=bool)
+    flat_neighbors = neighbors.reshape(-1)
+    flat_similarities = similarities.reshape(-1)
+    gains = np.bincount(
+        flat_neighbors,
+        weights=flat_similarities,
+        minlength=len(values),
+    ).astype(np.float64)
+
+    # Invert client -> neighbor edges once. Selecting a facility then touches
+    # only clients connected to it and updates only their neighboring gains.
+    inverse_order = np.argsort(flat_neighbors, kind="stable")
+    inverse_counts = np.bincount(flat_neighbors, minlength=len(values))
+    inverse_offsets = np.concatenate(([0], np.cumsum(inverse_counts)))
+    heap = [(-float(gain), facility) for facility, gain in enumerate(gains)]
+    heapq.heapify(heap)
+
+    for step in range(budget):
+        while True:
+            negative_stored_gain, facility = heapq.heappop(heap)
+            if unavailable[facility]:
+                continue
+            current_gain = float(gains[facility])
+            if not np.isclose(
+                -negative_stored_gain, current_gain, rtol=1e-10, atol=1e-10
+            ):
+                heapq.heappush(heap, (-current_gain, facility))
+                continue
+            break
+        selected[step] = facility
+        unavailable[facility] = True
+
+        start = inverse_offsets[facility]
+        stop = inverse_offsets[facility + 1]
+        edge_positions = inverse_order[start:stop]
+        for edge_position in edge_positions:
+            client = int(edge_position // k)
+            new_coverage = float(flat_similarities[edge_position])
+            old_coverage = covered[client]
+            if new_coverage <= old_coverage:
+                continue
+            row_similarities = similarities[client].astype(np.float64, copy=False)
+            decrements = np.maximum(row_similarities - old_coverage, 0.0)
+            decrements -= np.maximum(row_similarities - new_coverage, 0.0)
+            gains[neighbors[client]] -= decrements
+            covered[client] = new_coverage
+
+    metadata = {
+        "facility_objective": "sparse_knn_cosine_facility_location",
+        "facility_neighbors": int(k),
+        "facility_similarity": "(cosine + 1) / 2",
+        "facility_final_objective": float(covered.sum()),
+        "facility_mean_coverage": float(covered.mean()),
+        "facility_graph_device": str(torch_device),
     }
     return selected, metadata
 

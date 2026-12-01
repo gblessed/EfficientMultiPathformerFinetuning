@@ -1,4 +1,5 @@
 deepmimo==4.0.0b10
+huggingface_hub>=0.26
 joblib>=1.4
 matplotlib>=3.9
 numpy>=2.0

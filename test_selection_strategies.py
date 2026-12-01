@@ -9,7 +9,15 @@ def test_all_selection_strategies_are_reproducible_and_unique():
     environment = rng.normal(size=(100, 12)).astype(np.float32)
 
     for strategy in SELECTION_STRATEGIES:
-        kwargs = {"environment_features": environment} if strategy == "environmental_coverage" else {}
+        kwargs = {}
+        if strategy == "environmental_coverage":
+            kwargs["environment_features"] = environment
+        elif strategy == "contextual_facility_location":
+            kwargs.update(
+                contextual_features=environment,
+                facility_neighbors=8,
+                facility_device="cpu",
+            )
         first, _ = select_user_indices(strategy, positions, budget=10, seed=11, **kwargs)
         second, _ = select_user_indices(strategy, positions, budget=10, seed=11, **kwargs)
         assert np.array_equal(first, second)
@@ -39,8 +47,36 @@ def test_coverage_follows_the_greedy_max_min_rule():
         assert selected[step] == int(np.argmax(distances))
 
 
+def test_contextual_facility_location_covers_distinct_modes():
+    features = np.asarray(
+        [
+            [1.0, 0.0],
+            [0.99, 0.01],
+            [0.98, -0.01],
+            [-1.0, 0.0],
+            [-0.99, 0.01],
+            [-0.98, -0.01],
+        ],
+        dtype=np.float32,
+    )
+    positions = np.arange(len(features), dtype=np.float32)[:, None]
+    selected, metadata = select_user_indices(
+        "contextual_facility_location",
+        positions,
+        budget=2,
+        seed=0,
+        contextual_features=features,
+        facility_neighbors=len(features),
+        facility_device="cpu",
+    )
+    assert np.any(selected < 3)
+    assert np.any(selected >= 3)
+    assert metadata["facility_mean_coverage"] > 0.99
+
+
 if __name__ == "__main__":
     test_all_selection_strategies_are_reproducible_and_unique()
     test_clustered_selection_is_local()
     test_coverage_follows_the_greedy_max_min_rule()
-    print("3 selector tests passed")
+    test_contextual_facility_location_covers_distinct_modes()
+    print("4 selector tests passed")

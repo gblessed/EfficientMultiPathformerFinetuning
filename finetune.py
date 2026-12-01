@@ -23,6 +23,10 @@ from multiscenario_direct_training_first_step_residual_corridor import (
     build_first_step_assignments_with_corridor,
 )
 from scene_feature_utils import SceneFeatureBank
+from contextual_embedding_selection import (
+    extract_contextual_sos_embeddings,
+    reduce_contextual_embeddings,
+)
 from selection_strategies import (
     IndexedSequenceDataset,
     SELECTION_STRATEGIES,
@@ -147,6 +151,36 @@ def parse_args():
         default=0.95,
         help="Variance retained before environmental k-center selection; use 1.0 to disable PCA.",
     )
+    parser.add_argument(
+        "--embedding-pca-variance",
+        type=float,
+        default=0.95,
+        help="PCA variance retained for contextual embeddings before facility location.",
+    )
+    parser.add_argument(
+        "--embedding-pca-fit-sample-size",
+        type=int,
+        default=10000,
+        help="Maximum candidate sample used to fit contextual-embedding PCA.",
+    )
+    parser.add_argument(
+        "--embedding-batch-size",
+        type=int,
+        default=128,
+        help="Inference batch size when extracting contextual SOS embeddings.",
+    )
+    parser.add_argument(
+        "--facility-neighbors",
+        type=int,
+        default=128,
+        help="Neighbors per user in the sparse contextual facility-location graph.",
+    )
+    parser.add_argument(
+        "--facility-query-batch-size",
+        type=int,
+        default=512,
+        help="Query batch size used to construct the sparse similarity graph.",
+    )
     parser.add_argument("--use-material-features", action="store_true")
     parser.add_argument("--no-material-features", dest="use_material_features", action="store_false")
     parser.set_defaults(use_material_features=True)
@@ -220,6 +254,7 @@ def build_single_scenario_datasets(scenario, args, config):
         receiver_positions = np.asarray(base_train.dataset_filtered["rx_pos"], dtype=np.float32)
         transmitter_positions = np.asarray(base_train.dataset_filtered["tx_pos"], dtype=np.float32)
         environment_features = None
+        contextual_features = None
         if args.selection_strategy == "environmental_coverage":
             environment_features = build_environment_feature_matrix(
                 base_train,
@@ -228,14 +263,75 @@ def build_single_scenario_datasets(scenario, args, config):
                 corridor_k=args.corridor_k,
                 corridor_bins=args.corridor_bins,
             )
+        elif args.selection_strategy == "contextual_facility_location":
+            # The selection experiment assumes a target codebook is available.
+            # We instantiate that assumption using all candidate first-path
+            # targets, only for constructing the contextual selection prompts.
+            # Training below still rebuilds its codebook from the selected 1%.
+            print(
+                "Contextual selection: constructing the assumed available "
+                "candidate-pool codebook and standardized prompts...",
+                flush=True,
+            )
+            contextual_prompts, _, _, _ = build_first_step_assignments_with_corridor(
+                base_train,
+                base_val,
+                scene_bank,
+                n_clusters=min(args.n_clusters, len(base_train)),
+                nearest_k=args.nearest_k,
+                corridor_k=args.corridor_k,
+                corridor_bins=args.corridor_bins,
+            )
+            print(
+                f"Contextual selection: extracting {len(contextual_prompts):,} "
+                "pretrained SOS embeddings...",
+                flush=True,
+            )
+            raw_contextual_features = extract_contextual_sos_embeddings(
+                contextual_prompts,
+                args.pretrained_checkpoint,
+                hidden_dim=config["hidden_dim"],
+                n_layers=config["n_layers"],
+                n_heads=config["n_heads"],
+                batch_size=args.embedding_batch_size,
+                device=device,
+            )
+            del contextual_prompts
+            contextual_features, embedding_metadata = reduce_contextual_embeddings(
+                raw_contextual_features,
+                pca_variance=args.embedding_pca_variance,
+                pca_fit_sample_size=args.embedding_pca_fit_sample_size,
+                seed=args.selection_seed,
+            )
+            del raw_contextual_features
+            selection_metadata.update(embedding_metadata)
+            selection_metadata.update(
+                {
+                    "selection_codebook_assumption": (
+                        "available_target_codebook_instantiated_from_all_candidate_"
+                        "first_path_targets"
+                    ),
+                    "selection_prompt_standardizer_source": "all_candidate_pool",
+                    "finetuning_codebook_source": "selected_labeled_subset",
+                }
+            )
+            print(
+                "Contextual selection: maximizing sparse facility-location "
+                "coverage per transmitter...",
+                flush=True,
+            )
         selected_indices, strategy_metadata = select_user_indices(
             args.selection_strategy,
             receiver_positions,
             budget,
             seed=args.selection_seed,
             environment_features=environment_features,
+            contextual_features=contextual_features,
             pca_variance=args.environment_pca_variance,
             transmitter_positions=transmitter_positions,
+            facility_neighbors=args.facility_neighbors,
+            facility_query_batch_size=args.facility_query_batch_size,
+            facility_device=device,
         )
         selection_metadata.update(strategy_metadata)
         selection_metadata.update(
