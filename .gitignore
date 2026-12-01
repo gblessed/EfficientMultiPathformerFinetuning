@@ -6,6 +6,11 @@ deepmimo_scenarios/
 wandb/
 logs/
 __pycache__/
+.DS_Store
+*.aux
+*.out
+*.log
+*.synctex.gz
 # Ignore model/data binary files
 *.mat
 *.pth

@@ -1,0 +1,33 @@
+{
+  "scenario": "city_15_indianapolis_3p5",
+  "candidate_count": 66875,
+  "analysis_user_count": 10000,
+  "target": {
+    "raw_dimension": 22,
+    "reduced_dimension": 22
+  },
+  "spatial": {
+    "raw_dimension": 9,
+    "reduced_dimension": 9
+  },
+  "environment": {
+    "raw_dimension": 126,
+    "reduced_dimension": 31
+  },
+  "full_prompt": {
+    "raw_dimension": 136,
+    "reduced_dimension": 34
+  },
+  "model_sos": {
+    "raw_dimension": 1024,
+    "reduced_dimension": 360
+  },
+  "representations": [
+    "spatial",
+    "environment",
+    "full_prompt",
+    "model_sos"
+  ],
+  "analysis_k": 10,
+  "pair_count": 250
+}

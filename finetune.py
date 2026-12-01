@@ -174,6 +174,7 @@ def build_single_scenario_datasets(scenario, args, config):
     if args.selection_strategy != "full":
         budget = resolve_budget(candidate_count, args.budget_fraction, args.budget_count)
         receiver_positions = np.asarray(base_train.dataset_filtered["rx_pos"], dtype=np.float32)
+        transmitter_positions = np.asarray(base_train.dataset_filtered["tx_pos"], dtype=np.float32)
         environment_features = None
         if args.selection_strategy == "environmental_coverage":
             environment_features = build_environment_feature_matrix(
@@ -190,6 +191,7 @@ def build_single_scenario_datasets(scenario, args, config):
             seed=args.selection_seed,
             environment_features=environment_features,
             pca_variance=args.environment_pca_variance,
+            transmitter_positions=transmitter_positions,
         )
         selection_metadata.update(strategy_metadata)
         selection_metadata.update(
@@ -219,11 +221,12 @@ def build_single_scenario_datasets(scenario, args, config):
             f"({len(base_train) / candidate_count:.2%}); manifest={selection_manifest}"
         )
 
+    effective_clusters = min(args.n_clusters, len(base_train))
     train_aug_prompts, train_baselines, val_aug_prompts, val_baselines = build_first_step_assignments_with_corridor(
         base_train,
         base_val,
         scene_bank,
-        n_clusters=args.n_clusters,
+        n_clusters=effective_clusters,
         nearest_k=args.nearest_k,
         corridor_k=args.corridor_k,
         corridor_bins=args.corridor_bins,

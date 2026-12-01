@@ -1,0 +1,477 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsfonts, amsthm}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\newtheorem{remark}{Remark}
+
+\title{Optimizing User Selection for Efficient Adaptation of Multipath Wireless Foundation Models}
+\author{Blessed Guda}
+\date{November 2026}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+
+Modern machine learning has increasingly converged on the foundation model paradigm, in which large neural architectures are pretrained on broad, self-supervised objectives and subsequently reused across diverse downstream tasks~\cite{bommasani2021foundation}. In wireless communications, this paradigm is particularly compelling for emerging 5G and 6G networks. Millimeter-wave (mmWave) and massive multiple-input multiple-output (MIMO) deployments rely heavily on environment-aware physical-layer inference---including beam selection, channel estimation, user localization, and line-of-sight (LoS) classification---where narrow beams, severe blockage, and spatial heterogeneity make signal behavior highly sensitive to the surrounding physical geometry.
+
+Recent wireless foundation models such as WiFo~\cite{liu2025wifo}, LWM~\cite{alikhani2024lwm}, ChannelGPT~\cite{yu2024channelgpt}, and WirelessGPT~\cite{yang2025wirelessgpt} have begun to address this need by pretraining transformer architectures on large-scale channel state information (CSI) datasets via masked channel modeling (MCM). While these models produce reusable representations, operating directly on the aggregate channel tensor $H[k]$ entangles the underlying physical propagation paths with system-specific parameters such as antenna array responses, subcarrier spacing, and bandwidth configurations. Consequently, channel-level pretraining can obscure the geometric structure that actually governs electromagnetic wave propagation in a given environment.
+
+\paragraph{The Emergence of Multipath Foundation Models.}
+To overcome this limitation, \emph{MultiPathFormer}~\cite{guda2026multipathformer} shifts the pretraining object from the collapsed channel tensor to the underlying multipath propagation process itself. Rather than reconstructing masked entries of a channel matrix, MultiPathFormer represents each transmitter--receiver (tx--rx) link as an ordered, variable-length sequence of continuous-valued path tokens ordered by descending path power:
+\begin{equation}
+    \mathcal{P}_{m,b,u} = \big(\pi_1^{(m,b,u)}, \dots, \pi_{L_{m,b,u}}^{(m,b,u)}\big),
+\end{equation}
+where each path token $\pi_l = (\rho_l, \tau_l, \phi_l, \theta_{l,\mathrm{az}}^{\mathrm{aoa}}, \theta_{l,\mathrm{el}}^{\mathrm{aoa}}, \theta_{l,\mathrm{az}}^{\mathrm{aod}}, \theta_{l,\mathrm{el}}^{\mathrm{aod}}, z_l)$ encodes path power, propagation delay, phase, azimuth/elevation angles of arrival and departure, and a multi-hot interaction indicator $z_l \in \{0,1\}^4$ (LoS, reflection, diffraction, or scattering). Pretrained autoregressively via next-path prediction across 27 DeepMIMO environments (23.9M multipath tokens), MultiPathFormer augments its encoder--decoder transformer backbone with two key mechanisms: (i) an \emph{Environmental Retrieval-Augmented Generation (RAG)} module that extracts link-specific local and tx--rx corridor geometry from 3D scene models (e.g., OpenStreetMap), and (ii) a \emph{First-Path Cluster Codebook} that provides a K-Means spatial prior for the dominant first path. Together, these components decouple propagation physics from array/subcarrier configurations, improve interpretability, and yield substantial gains over channel-based foundation models across beam prediction, localization, LoS classification, and channel estimation~\cite{guda2026multipathformer}.
+
+\paragraph{The Data Acquisition Bottleneck.}
+Despite these advantages, adapting a pretrained multipath foundation model to a \emph{new} deployment environment remains bottlenecked by the high cost of acquiring ground-truth multipath labels. As shown in~\cite{guda2026multipathformer}, zero-shot evaluation of MultiPathFormer on completely unseen environments suffers a sharp degradation compared to held-out users in seen environments (e.g., delay MAE increases from $0.071\,\mu\mathrm{s}$ to $0.326\,\mu\mathrm{s}$ and power MAE from $4.160\,\mathrm{dB}$ to $22.753\,\mathrm{dB}$), whereas scenario-specific fine-tuning recovers high accuracy and outperforms training from scratch. However, obtaining the multipath sequences $\{\mathcal{P}_u\}$ required for fine-tuning is expensive in both real-world and simulated settings:
+\begin{itemize}
+    \item \textbf{Real-world measurement cost:} Collecting labeled propagation data in a physical environment requires specialized channel-sounding hardware, coordinated field measurements or drive tests across many spatially distributed receiver locations, and computationally intensive super-resolution parameter estimation to extract individual path powers, delays, and angles from raw channel measurements.
+    \item \textbf{Simulation (ray-tracing) cost:} High-fidelity electromagnetic ray tracers such as NVIDIA Sionna RT~\cite{hoydis2023sionna} and Remcom Wireless InSite provide accurate site-specific labels, but at significant computational expense. Across the 31 DeepMIMO scenarios studied in~\cite{guda2026multipathformer}, a single environment contains between $25{,}669$ and $320{,}104$ active receiver locations, each supporting up to $L \le 25$ propagation paths~\cite{alkhateeb2019deepmimo}. For a scene represented by $N_{\mathrm{tri}}$ geometric primitives (typically organized in a bounding volume hierarchy with $O(\log N_{\mathrm{tri}})$ intersection lookup), shooting-and-bouncing ray tracing with $R$ launched rays per link and maximum interaction depth $D_{\max}$ incurs computational work scaling as
+    \begin{equation}
+        \mathcal{C}_{\mathrm{RT}}(\mathcal{U}) = \mathcal{O}\!\left(|\mathcal{U}| \cdot R \cdot D_{\max} \cdot \log N_{\mathrm{tri}}\right)
+    \end{equation}
+    for receiver-centric tracing (or comparable per-receiver path-capture, reflection/diffraction tree evaluation, and deduplication overhead under transmitter-centric ray launching). Dense labeling across all candidate users $|\mathcal{U}|$ is therefore slow and resource-intensive.
+\end{itemize}
+In practice, an engineer deploying MultiPathFormer in a new site often faces a large pool of candidate user locations $\mathcal{U}$ but can afford to label only a small budget $b \ll |\mathcal{U}|$ of them. Crucially, MultiPathFormer retains low prediction error even when fine-tuned on small user fractions (e.g., $10\%$--$20\%$ of users)~\cite{guda2026multipathformer}, suggesting that careful user selection can dramatically reduce data-acquisition cost. Conversely, naive or spatially clustered sampling risks spending the budget on redundant propagation conditions (such as nearly identical LoS links along the same street) while leaving shadowed, non-line-of-sight (NLoS), or reflection-dominated regimes unrepresented. This motivates our central question: \emph{Given only pre-acquisition geometric and environmental information, which $b$ users should we label so that fine-tuning MultiPathFormer on their data achieves the best generalization performance on all remaining unseen users?}
+
+\section{Optimization Problem Definition}
+
+We formalize the budgeted user-selection problem for adapting a pretrained MultiPathFormer model to a new target environment $m$ with a fixed transmitter $b$ at known position $x_{\mathrm{tx}} \in \mathbb{R}^3$.
+
+\paragraph{Candidate Pool and Pre-Acquisition Observables.}
+Let $\mathcal{U} = \{1, 2, \dots, N\}$ denote the finite set of candidate receiver (user) locations in the target environment. Prior to acquiring any multipath labels, we observe only label-free geometric and environmental features for every candidate $u \in \mathcal{U}$:
+\begin{enumerate}
+    \item The receiver's three-dimensional spatial coordinates $x_{\mathrm{rx}}^{(u)} \in \mathbb{R}^3$.
+    \item The link-specific Environmental RAG context $x_{\mathrm{env}}^{(u)} \triangleq x_m^{\mathrm{tx-rx}}(x_{\mathrm{tx}}, x_{\mathrm{rx}}^{(u)}) \in \mathbb{R}^{d_{\mathrm{env}}}$, constructed from available 3D scene geometry (e.g., building footprints, heights, and material descriptors from OpenStreetMap). As in~\cite{guda2026multipathformer}, $x_{\mathrm{env}}^{(u)}$ comprises dense descriptors of the $K_{\mathrm{local}}$ nearest objects to $x_{\mathrm{tx}}$ and $x_{\mathrm{rx}}^{(u)}$, dense descriptors of the $K_{\mathrm{corr}}$ objects closest to the tx--rx propagation corridor, and sparse multi-scale object counts and maximum heights across local radii and corridor bins.
+\end{enumerate}
+By contrast, the ground-truth multipath sequence $\mathcal{P}_u = (\pi_1^{(u)}, \dots, \pi_{L_u}^{(u)})$ for user $u$ is \emph{unobserved} until we pay the measurement or ray-tracing cost to query it.
+
+\paragraph{Budgeted Selection and Model Adaptation.}
+Suppose we are given a fixed labeling budget $b \in \mathbb{N}$ with $b \ll N$. We must choose a subset of users $S \subseteq \mathcal{U}$ satisfying $|S| \le b$. Once $S$ is selected, we acquire the ground-truth multipath labels for the chosen users, forming the labeled adaptation dataset
+\begin{equation}
+    \mathcal{D}_S = \big\{\big(x_{\mathrm{rx}}^{(u)},\, x_{\mathrm{env}}^{(u)},\, \mathcal{P}_u\big)\big\}_{u \in S}.
+\end{equation}
+Using $\mathcal{D}_S$, we adapt the pretrained MultiPathFormer foundation checkpoint $\theta_0$ to the target environment. Specifically, we first fit the environment's $K$-cluster First-Path Codebook $\mathcal{C}(S) = \{(c_k(S), \sigma_k(S))\}_{k=1}^K$ via K-Means on the first-path power and delay pairs $\{(\rho_1^{(u)}, \tau_1^{(u)})\}_{u \in S}$ of the selected training users. We then fine-tune the model parameters starting from $\theta_0$ to obtain adapted parameters $\theta^*(S)$ by minimizing the MultiPathFormer training loss over $\mathcal{D}_S$:
+\begin{equation}
+    \theta^*(S) \in \arg\min_{\theta} \; \frac{1}{|S|} \sum_{u \in S} \mathcal{L}_{\mathrm{MPF}}\!\left(f_\theta\big(x_{\mathrm{tx}}, x_{\mathrm{rx}}^{(u)}, x_{\mathrm{env}}^{(u)}, \mathcal{C}(S)\big),\, \mathcal{P}_u\right),
+\end{equation}
+where $\mathcal{L}_{\mathrm{MPF}} = \mathcal{L}_{\mathrm{path}} + \lambda_{\mathrm{int}}\mathcal{L}_{\mathrm{int}} + \lambda_{\mathrm{len}}\mathcal{L}_{\mathrm{len}}$ combines the continuous path-parameter $\ell_2$ regression loss, the interaction-type cross-entropy loss, and the path-count squared error~\cite{guda2026multipathformer}. At inference time on any unseen user $u \in \mathcal{U} \setminus S$, MultiPathFormer assigns the first-path prior from the nearest selected user $u^* = \arg\min_{v \in S} \|x_{\mathrm{rx}}^{(u)} - x_{\mathrm{rx}}^{(v)}\|_2^2$ and autoregressively generates the predicted multipath sequence $\hat{\mathcal{P}}_u(\theta^*(S))$.
+
+\paragraph{True Generalization Objective.}
+Importantly, our goal is \emph{not} merely to select users that are mutually similar or close in coordinate space, nor is it simply to minimize training loss on $S$. Rather, we seek the subset $S$ whose induced fine-tuned model $\theta^*(S)$ achieves the lowest prediction error on the \emph{unseen} users $\mathcal{U} \setminus S$:
+\begin{equation}
+    \min_{S \subseteq \mathcal{U},\; |S| \le b} \; \mathcal{J}(S) \triangleq \frac{1}{|\mathcal{U} \setminus S|} \sum_{u \in \mathcal{U} \setminus S} \mathcal{L}_{\mathrm{eval}}\!\left(\hat{\mathcal{P}}_u\big(\theta^*(S)\big),\, \mathcal{P}_u\right),
+    \label{eq:true_obj}
+\end{equation}
+where $\mathcal{L}_{\mathrm{eval}}$ measures autoregressive multipath generation quality without teacher forcing (e.g., mean absolute error in path delay $\tau_l$, power $\rho_l$, arrival/departure angles, and interaction F1 score).
+
+\paragraph{Why Direct Optimization of~\eqref{eq:true_obj} Is Intractable.}
+Problem~\eqref{eq:true_obj} is a bi-level, black-box combinatorial optimization problem that cannot be solved directly at selection time for two fundamental reasons:
+\begin{enumerate}
+    \item \textbf{Pre-acquisition label unavailability:} Neither the inner adaptation dataset $\mathcal{D}_S$ (required to compute $\theta^*(S)$ and $\mathcal{C}(S)$) nor the outer unseen-user labels $\{\mathcal{P}_u\}_{u \in \mathcal{U} \setminus S}$ (required to evaluate $\mathcal{J}(S)$) are available before spending the labeling budget $b$.
+    \item \textbf{Combinatorial and non-linear coupling:} Even if all labels were known in advance, evaluating $\mathcal{J}(S)$ for a single candidate subset $S$ requires fitting $\mathcal{C}(S)$, fine-tuning a $35.5\mathrm{M}$-parameter autoregressive transformer, and running autoregressive rollout over $|\mathcal{U} \setminus S|$ users. Exhaustive search over all $\binom{N}{b}$ subsets is computationally infeasible for realistic candidate pools ($N \sim 10^4$--$10^5$).
+\end{enumerate}
+Consequently, solving~\eqref{eq:true_obj} in practice requires designing a tractable, label-free surrogate objective built solely from the pre-acquisition features $\{(x_{\mathrm{rx}}^{(u)}, x_{\mathrm{env}}^{(u)})\}_{u \in \mathcal{U}}$ that correlates strongly with unseen-user generalization performance after fine-tuning.
+
+\section{Label-Free Surrogate Formulations}
+
+To approximate the intractable bi-level generalization objective~\eqref{eq:true_obj} without querying multipath labels, we decouple the problem into two modular components: (i) constructing a label-free representation $z_u \in \mathbb{R}^d$ for every candidate user $u \in \mathcal{U}$, and (ii) solving a tractable combinatorial or convex surrogate problem over $\{z_u\}_{u \in \mathcal{U}}$.
+
+\subsection{Modular Label-Free Feature Representations}
+
+All optimization formulations developed below accept an arbitrary label-free embedding $z_u \in \mathbb{R}^d$ computed before label acquisition. In the MultiPathFormer setting, three natural choices arise:
+\begin{enumerate}
+    \item \textbf{Spatial coordinates:} $z_u = \tilde{x}_{\mathrm{rx}}^{(u)} \in \mathbb{R}^3$ (standardized receiver coordinates), serving as a geometry-only baseline.
+    \item \textbf{Coordinates + Environmental RAG:} $z_u = [\alpha\,\tilde{x}_{\mathrm{rx}}^{(u)},\; \beta\,\tilde{x}_{\mathrm{env}}^{(u)}]$, combining spatial position with standardized local and tx--rx corridor descriptors.
+    \item \textbf{Frozen MultiPathFormer contextual embeddings:} $z_u = \phi_{\theta_0}(q_u) \in \mathbb{R}^d$, where $q_u$ is the complete conditioning prompt and $\phi_{\theta_0}(q_u)$ is the hidden state produced for a constant start-of-sequence (SOS) path token after cross-attention to the four prompt-prefix tokens. A single forward pass through the frozen pretrained checkpoint therefore yields a nonlinear, propagation-aware representation without autoregressive rollout. The embedding may subsequently be centered, projected by PCA, and normalized before computing similarities. Because $\theta_0$ was pretrained across 27 environments, $\phi_{\theta_0}(u)$ can learn to weight geometric, codebook, and corridor attributes according to their effect on multipath propagation rather than according to their raw numerical scale.
+\end{enumerate}
+Where needed, spatial proximity can be explicitly preserved alongside environmental or learned embeddings via a composite similarity or distance metric, directly supporting MultiPathFormer's nearest-neighbor First-Path Codebook lookup at inference time.
+
+\subsection{Theoretical Bridge to Unseen-User Generalization}
+
+We justify our surrogate objectives through two complementary theoretical mechanisms linking pre-acquisition geometry to post-adaptation test error $\mathcal{J}(S)$.
+
+\paragraph{Coreset Coverage Bounds (Lipschitz Generalization).}
+Let $\ell_u(\theta) \triangleq \mathcal{L}_{\mathrm{eval}}(\hat{\mathcal{P}}_u(\theta), \mathcal{P}_u)$ denote the evaluation loss on user $u$ under adapted parameters $\theta$, and let $d(z_u, z_v)$ be a metric on the representation space.
+
+\begin{proposition}[Covering-Based Generalization Bound]\label{prop:coreset_bound}
+Suppose the loss $\ell_u(\theta^*(S))$ is $L$-Lipschitz with respect to the representation metric $d$, i.e., $|\ell_u(\theta^*(S)) - \ell_v(\theta^*(S))| \le L\, d(z_u, z_v)$ for all $u, v \in \mathcal{U}$. For each unseen user $u \in \mathcal{U} \setminus S$, let $v(u) \in \arg\min_{v \in S} d(z_u, z_v)$ denote its nearest selected representative. Then the unseen-user generalization error~\eqref{eq:true_obj} satisfies
+\begin{align}
+    \mathcal{J}(S) &\le \frac{1}{|\mathcal{U} \setminus S|} \sum_{u \in \mathcal{U} \setminus S} \ell_{v(u)}\big(\theta^*(S)\big) + \frac{L}{|\mathcal{U} \setminus S|} \sum_{u \in \mathcal{U} \setminus S} \min_{v \in S} d(z_u, z_v) \label{eq:voronoi_bound} \\
+    &\le \max_{v \in S} \ell_v\big(\theta^*(S)\big) + \frac{L}{|\mathcal{U} \setminus S|} \sum_{u \in \mathcal{U} \setminus S} \min_{v \in S} d(z_u, z_v) \label{eq:avg_bound} \\
+    &\le \max_{v \in S} \ell_v\big(\theta^*(S)\big) + L \max_{u \in \mathcal{U}} \min_{v \in S} d(z_u, z_v). \label{eq:worst_bound}
+\end{align}
+\end{proposition}
+\begin{proof}
+For each unseen user $u \in \mathcal{U} \setminus S$, let $v(u)$ be its nearest selected representative as defined above. The $L$-Lipschitz condition gives
+\begin{equation*}
+    \ell_u(\theta^*(S)) \le \ell_{v(u)}(\theta^*(S)) + L\, d\big(z_u, z_{v(u)}\big) = \ell_{v(u)}(\theta^*(S)) + L \min_{v \in S} d(z_u, z_v).
+\end{equation*}
+Averaging over all $u \in \mathcal{U} \setminus S$ yields the Voronoi-weighted bound~\eqref{eq:voronoi_bound}. Replacing each $\ell_{v(u)}(\theta^*(S))$ by $\max_{v \in S} \ell_v(\theta^*(S))$ gives~\eqref{eq:avg_bound}, and bounding the average covering distance by its worst-case maximum over $\mathcal{U}$ yields~\eqref{eq:worst_bound}.
+\end{proof}
+
+\begin{remark}[Physical Validity of Lipschitzness Across LoS/NLoS Boundaries]\label{rem:lipschitz_los}
+In raw 3D coordinate space ($z_u = x_{\mathrm{rx}}^{(u)}$), wireless propagation is not globally Lipschitz: two receivers separated by only a few meters across a building corner can experience an abrupt LoS-to-NLoS transition with large jumps in path power, delay, and prediction loss, inflating the global constant $L$. Incorporating Environmental RAG descriptors $x_{\mathrm{env}}^{(u)}$ or frozen contextual embeddings $\phi_{\theta_0}(q_u)$ separates obstructed and unobstructed propagation corridors in representation space, making the effective local Lipschitz constant substantially smaller and tightening Proposition~\ref{prop:coreset_bound}.
+\end{remark}
+
+After fine-tuning on $S$, the first term $\max_{v \in S} \ell_v(\theta^*(S))$ is small. Thus, Proposition~\ref{prop:coreset_bound} shows that unseen-user generalization is controlled by the \emph{average covering distance} in~\eqref{eq:avg_bound} and the \emph{worst-case covering radius} in~\eqref{eq:worst_bound} (cf.~\cite{sener2018active}). Moreover, because MultiPathFormer copies its First-Path Codebook prior from the nearest selected user $u^* = \arg\min_{v \in S} \|x_{\mathrm{rx}}^{(u)} - x_{\mathrm{rx}}^{(v)}\|_2^2$, reducing covering distance directly mitigates first-path prior mismatch on unseen users.
+
+\paragraph{Linearized Fine-Tuning and Predictive Variance.}
+When fine-tuning a pretrained foundation checkpoint $\theta_0$ on a small budget $b \ll N$, parameter updates remain close to $\theta_0$, motivating a linearized feature-adaptation model $y_u = w_*^\top \phi_u + \epsilon_u$ over pretrained encoder embeddings $\phi_u \triangleq \phi_{\theta_0}(u) \in \mathbb{R}^d$ with independent zero-mean noise $\mathrm{Var}(\epsilon_u) = \sigma^2$. Under ridge regularization $\lambda > 0$, the adapted estimate $\hat{w}(S)$ has posterior covariance
+\begin{equation}
+    \Sigma(S) = \sigma^2 \left(\lambda I_d + \sum_{v \in S} \phi_v \phi_v^\top\right)^{-1}.
+    \label{eq:posterior_cov}
+\end{equation}
+Minimizing the log-volume of the parameter confidence ellipsoid $\log\det \Sigma(S)$ is equivalent to maximizing $\log\det(I_d + \lambda^{-1} \sum_{v \in S} \phi_v \phi_v^\top)$---the classical \emph{D-optimal experimental design} criterion---which, by the Kiefer--Wolfowitz equivalence theorem~\cite{kiefer1960equivalence,pukelsheim2006optimal}, simultaneously minimizes the worst-case predictive variance $\max_{u \in \mathcal{U}} \phi_u^\top \Sigma(S) \phi_u$ in the continuous design limit.
+
+\subsection{Empirical Validation of Representation Geometry}
+\label{sec:representation_validation}
+
+The covering argument in Proposition~\ref{prop:coreset_bound} is useful only when proximity in the chosen representation corresponds to similarity in propagation behavior. We therefore conduct a retrospective diagnostic on the Indianapolis DeepMIMO environment before applying Facility Location. This diagnostic uses multipath labels only to \emph{evaluate} representation geometry; the candidate representations themselves are computed by the same frozen feature pipeline that will later supply the selection objective. For the present study we treat the target-environment First-Path Codebook as available, so that the complete prompt and model embedding include its assigned delay/power centroid and cluster standard deviation. Removing this assumption requires a separate label-free codebook construction or neutral prompt ablation.
+
+\paragraph{Representations and propagation target.}
+We draw a transmitter-stratified sample of $10{,}000$ users from the fixed $66{,}875$-user adaptation candidate pool and compare four representations:
+\begin{enumerate}
+    \item $z_u^{\mathrm{sp}}$: standardized transmitter coordinates, receiver coordinates, and their relative displacement ($9$ dimensions);
+    \item $z_u^{\mathrm{env}}$: the standardized $126$-dimensional Environmental RAG vector, projected to $31$ principal components retaining $95\%$ of variance;
+    \item $z_u^{\mathrm{prompt}}$: the complete standardized $136$-dimensional prompt (coordinates, codebook centroid and spread, and Environmental RAG), projected to $34$ components retaining $95\%$ of variance; and
+    \item $z_u^{\mathrm{SOS}}$: the frozen MultiPathFormer hidden state for a constant SOS path token conditioned on the complete prompt. The $1024$-dimensional state is standardized, projected to $360$ components retaining $95\%$ of variance, and $\ell_2$-normalized.
+\end{enumerate}
+To quantify true propagation similarity, each user is assigned a standardized $22$-dimensional diagnostic signature $y_u$ containing path count, first-path delay and power, delay/power means and spreads, sine--cosine encodings of first-path phase and arrival/departure angles, interaction-type fractions, and LoS state. This fixed-dimensional summary is not used for training or selection.
+
+\paragraph{Comparable relative distances.}
+Raw Euclidean distances from spaces of different dimensions and preprocessing are not directly comparable. For each representation $r$, we therefore estimate its characteristic scale from $100{,}000$ random user pairs,
+\begin{equation}
+    m_r \triangleq \operatorname*{median}_{(i,j)\sim\mathcal{R}}
+    \left\|z_i^{(r)}-z_j^{(r)}\right\|_2,
+\end{equation}
+and report the dimensionless relative distance
+\begin{equation}
+    \bar d_r(i,j) \triangleq
+    \frac{\left\|z_i^{(r)}-z_j^{(r)}\right\|_2}{m_r}.
+    \label{eq:normalized_rep_distance}
+\end{equation}
+Thus, $\bar d_r=1$ means that a pair is as far apart as a typical random pair \emph{within representation $r$}, $\bar d_r<1$ denotes an unusually close pair, and $\bar d_r>1$ denotes an unusually distant pair. This normalization supports comparisons of relative neighborhood structure across representations; it does not assert equality of their raw units or metric geometry. We normalize target-signature distance analogously by its random-pair median, obtaining $\bar d_y(i,j)$.
+
+\paragraph{Empirical local Lipschitz diagnostic.}
+For every representation, we construct its $10$-nearest-neighbor graph and compute the local ratio
+\begin{equation}
+    \widehat{L}_{ij}^{(r)} \triangleq
+    \frac{\bar d_y(i,j)}{\max\{\bar d_r(i,j),\epsilon\}},
+    \qquad (i,j)\in E_{10}^{(r)}.
+    \label{eq:empirical_lipschitz}
+\end{equation}
+This is a finite-sample smoothness diagnostic for the propagation map $z\mapsto y$, not an estimate or proof of the global loss-Lipschitz constant assumed in Proposition~\ref{prop:coreset_bound}. Because the sample maximum is dominated by isolated near-duplicate pairs, we emphasize the $95$th and $99$th percentiles. We also report Spearman correlation between representation distance and target-signature distance over the random pairs.
+
+\begin{table}[t]
+\centering
+\caption{Alignment between representation distance and multipath behavior on $10{,}000$ Indianapolis candidate users. Higher Spearman correlation is better; lower empirical Lipschitz ratios indicate a smoother local propagation map.}
+\label{tab:representation_lipschitz}
+\resizebox{0.88\textwidth}{!}{%
+\begin{tabular}{lrrrr}
+\hline
+Representation & Distance--target Spearman $\uparrow$ & Mean local $\bar d_y$ $\downarrow$ & $\widehat L_{95}$ $\downarrow$ & $\widehat L_{99}$ $\downarrow$ \\
+\hline
+Spatial geometry & 0.263 & 0.450 & 50.15 & 72.87 \\
+Environmental RAG & 0.272 & 0.504 & 8.67 & 18.47 \\
+Complete prompt & 0.329 & 0.484 & 7.96 & 16.49 \\
+Contextual SOS embedding & \textbf{0.481} & \textbf{0.419} & \textbf{3.66} & \textbf{7.22} \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:representation_lipschitz} provides quantitative support for Remark~\ref{rem:lipschitz_los}. Coordinate neighborhoods have the largest Lipschitz tail: physically adjacent users can exhibit abrupt propagation changes that are almost invisible in coordinate distance. Environmental descriptors reduce this tail substantially, while the complete prompt additionally improves global distance--target alignment. The contextual SOS embedding performs best on all reported criteria, increasing distance--target rank correlation from $0.329$ for the same raw prompt to $0.481$ and reducing the $95$th-percentile local ratio from $7.96$ to $3.66$. The gain over the complete prompt is important: it indicates that the frozen transformer contributes propagation-aware nonlinear geometry beyond simply receiving more input features.
+
+\paragraph{Propagation-boundary pair analysis.}
+We complement aggregate statistics by mining three sets of $250$ challenging pairs: (i) users that are nearest neighbors in spatial space but maximally dissimilar in target-signature space, (ii) users that are nearest neighbors in target-signature space but maximally distant spatially, and (iii) users that are nearest neighbors in Environmental RAG space but differ maximally in interaction composition. Table~\ref{tab:boundary_pairs} reports the median relative distance~\eqref{eq:normalized_rep_distance} for each fixed pair set.
+
+\begin{table}[t]
+\centering
+\caption{Median representation distance for diagnostic propagation-boundary pairs. Every entry is divided by that representation's median random-pair distance; $1$ therefore denotes typical random-pair separation. Arrows indicate the desirable direction for each diagnostic.}
+\label{tab:boundary_pairs}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrr}
+\hline
+Pair regime & Spatial & Environmental RAG & Complete prompt & Contextual SOS \\
+\hline
+Spatially close, propagation-dissimilar ($\uparrow$) & 0.030 & 0.379 & 0.370 & \textbf{0.570} \\
+Spatially distant, propagation-similar ($\downarrow$) & 1.359 & 1.144 & 1.138 & \textbf{0.978} \\
+Environment-close, interaction-different ($\uparrow$) & 0.016 & 0.049 & 0.081 & \textbf{0.295} \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+For the first and third regimes, a useful representation should push the difficult pairs farther apart; the contextual embedding does so most strongly. For the second regime, it should pull propagation-equivalent pairs together; the contextual embedding reduces their median distance from $1.359$ in spatial space to $0.978$. The latter value is only slightly below typical random-pair separation, so the result is an improvement rather than evidence that all spatially distant propagation analogues collapse into tight clusters. Together, Tables~\ref{tab:representation_lipschitz} and~\ref{tab:boundary_pairs} motivate using contextual SOS embeddings as the primary similarity space for Facility Location, while retaining spatial, environmental, and complete-prompt objectives as controlled baselines. The definitive test remains downstream fine-tuning under matched budgets, since favorable representation geometry is supportive but not sufficient evidence of lower generalization error.
+
+\subsection{Three Complementary Optimization Formulations}
+
+Grounded in the two principles above, we formulate three distinct label-free optimization problems over the budget constraint $S \subseteq \mathcal{U}$, $|S| \le b$.
+
+\paragraph{1. Submodular Facility Location (Average Coverage).}
+Given a bounded, nonnegative similarity kernel $\mathrm{sim}(z_u, z_v) \in [0, 1]$ decreasing in $d(z_u, z_v)$ (e.g., an RBF kernel $\exp(-\|z_u - z_v\|_2^2 / (2\sigma^2))$ or a convex combination of spatial and environmental kernels), we maximize total representation coverage:
+\begin{equation}
+    \max_{S \subseteq \mathcal{U},\; |S| \le b} \; F_{\mathrm{FL}}(S) \triangleq \sum_{u \in \mathcal{U}} \max_{v \in S} \mathrm{sim}(z_u, z_v),
+    \label{eq:fl_obj}
+\end{equation}
+with the convention $F_{\mathrm{FL}}(\emptyset) = 0$. Maximizing~\eqref{eq:fl_obj} directly parallels minimizing the average covering distance in~\eqref{eq:avg_bound}, discouraging redundant selections in dense clusters while prioritizing users that represent large groups of candidate locations.
+
+\paragraph{2. Minimax Geometric Coverage ($k$-Center).}
+To directly minimize the worst-case covering radius in~\eqref{eq:worst_bound}, we solve the metric $k$-center problem:
+\begin{equation}
+    \min_{S \subseteq \mathcal{U},\; |S| \le b} \; r(S) \triangleq \max_{u \in \mathcal{U}} \min_{v \in S} d(z_u, z_v).
+    \label{eq:kcenter_obj}
+\end{equation}
+Unlike Facility Location, $k$-center guards against leaving rare propagation regimes (e.g., isolated shadowed streets or NLoS pockets) completely unrepresented, at the potential cost of allocating budget to geometric outliers.
+
+\paragraph{3. D-Optimal Experimental Design (Log-Det Maximization).}
+Given normalized feature embeddings $\phi_u \in \mathbb{R}^d$ (such as pretrained MultiPathFormer encoder representations) and regularization $\lambda > 0$, we maximize the log-determinant information gain:
+\begin{equation}
+    \max_{S \subseteq \mathcal{U},\; |S| \le b} \; F_{\mathrm{D}}(S) \triangleq \log\det\!\left(I_d + \frac{1}{\lambda} \sum_{v \in S} \phi_v \phi_v^\top\right).
+    \label{eq:dopt_obj}
+\end{equation}
+Whereas Facility Location and $k$-center operate purely through pairwise distances, $F_{\mathrm{D}}(S)$ explicitly selects users whose representations span orthogonal directions in feature space, directly shrinking the linearized parameter uncertainty~\eqref{eq:posterior_cov}.
+
+\section{Optimization Algorithms and Theoretical Analysis}
+
+All three formulations~\eqref{eq:fl_obj}--\eqref{eq:dopt_obj} are NP-hard combinatorial optimization problems in general. Below we establish their structural properties, polynomial-time approximation algorithms with provable guarantees, and convex relaxations that yield instance-specific optimality certificates.
+
+\subsection{Submodular Maximization and Accelerated Greedy Algorithms}
+
+Recall that a set function $F : 2^{\mathcal{U}} \to \mathbb{R}$ is \emph{monotone} if $F(A) \le F(B)$ whenever $A \subseteq B \subseteq \mathcal{U}$, and \emph{submodular} if it exhibits diminishing marginal returns: for all $A \subseteq B \subseteq \mathcal{U}$ and $e \in \mathcal{U} \setminus B$,
+\begin{equation*}
+    \Delta_F(e \mid A) \triangleq F(A \cup \{e\}) - F(A) \ge F(B \cup \{e\}) - F(B) \triangleq \Delta_F(e \mid B).
+\end{equation*}
+
+\begin{theorem}[Monotone Submodularity of $F_{\mathrm{FL}}$ and $F_{\mathrm{D}}$]\label{thm:submod}
+Both the Facility Location objective $F_{\mathrm{FL}}(S)$ in~\eqref{eq:fl_obj} (with $\mathrm{sim}(z_u, z_v) \ge 0$) and the D-Optimal objective $F_{\mathrm{D}}(S)$ in~\eqref{eq:dopt_obj} (with $\lambda > 0$) are normalized ($F(\emptyset) = 0$), monotone, and submodular.
+\end{theorem}
+\begin{proof}
+\emph{Part 1 ($F_{\mathrm{FL}}$):} Clearly $F_{\mathrm{FL}}(\emptyset) = 0$. Since $F_{\mathrm{FL}}(S) = \sum_{u \in \mathcal{U}} f_u(S)$ with $f_u(S) = \max_{v \in S} s_{uv}$ ($s_{uv} \triangleq \mathrm{sim}(z_u, z_v) \ge 0$) and nonnegative sums preserve monotonicity and submodularity, it suffices to verify each $f_u$. For any $A \subseteq B$ and $e \notin B$, $f_u(A) \le f_u(B)$ immediately implies monotonicity. Moreover,
+\begin{equation*}
+    \Delta_{f_u}(e \mid A) = \max\big(0,\, s_{ue} - f_u(A)\big) \ge \max\big(0,\, s_{ue} - f_u(B)\big) = \Delta_{f_u}(e \mid B),
+\end{equation*}
+establishing submodularity of $F_{\mathrm{FL}}$.
+
+\emph{Part 2 ($F_{\mathrm{D}}$):} Clearly $F_{\mathrm{D}}(\emptyset) = \log\det(I_d) = 0$. Define $M(S) \triangleq I_d + \lambda^{-1} \sum_{v \in S} \phi_v \phi_v^\top \succ 0$. By the matrix determinant lemma, for any $S \subseteq \mathcal{U}$ and $e \notin S$,
+\begin{equation}
+    \Delta_{F_{\mathrm{D}}}(e \mid S) = \log\det\!\left(M(S) + \frac{1}{\lambda}\phi_e \phi_e^\top\right) - \log\det M(S) = \log\!\left(1 + \frac{1}{\lambda}\phi_e^\top M(S)^{-1} \phi_e\right).
+    \label{eq:dopt_gain}
+\end{equation}
+Since $M(S) \succ 0$, we have $\phi_e^\top M(S)^{-1} \phi_e \ge 0$, so $\Delta_{F_{\mathrm{D}}}(e \mid S) \ge 0$ (monotonicity). For any $A \subseteq B$, $M(B) - M(A) = \lambda^{-1}\sum_{v \in B \setminus A} \phi_v \phi_v^\top \succeq 0$, which implies $M(B) \succeq M(A) \succ 0$ and hence $M(B)^{-1} \preceq M(A)^{-1}$. Therefore,
+\begin{equation*}
+    \phi_e^\top M(B)^{-1} \phi_e \le \phi_e^\top M(A)^{-1} \phi_e \implies \Delta_{F_{\mathrm{D}}}(e \mid B) \le \Delta_{F_{\mathrm{D}}}(e \mid A),
+\end{equation*}
+proving submodularity of $F_{\mathrm{D}}$.
+\end{proof}
+
+\begin{corollary}[Greedy Approximation Guarantee~\cite{nemhauser1978analysis}]\label{cor:greedy}
+Starting from $S_0 = \emptyset$, let the greedy algorithm iteratively select $v_t \in \arg\max_{e \in \mathcal{U} \setminus S_{t-1}} \Delta_F(e \mid S_{t-1})$ and set $S_t = S_{t-1} \cup \{v_t\}$ for $t = 1, \dots, b$. For both $F \in \{F_{\mathrm{FL}}, F_{\mathrm{D}}\}$, the returned subset $S_b$ satisfies
+\begin{equation*}
+    F(S_b) \ge \left(1 - \frac{1}{e}\right) \max_{S \subseteq \mathcal{U},\; |S| \le b} F(S) \approx 0.632\, F(S^*).
+\end{equation*}
+\end{corollary}
+
+\paragraph{Scalable Execution for Large Candidate Pools ($N \sim 10^4$--$10^5$).}
+Naive greedy evaluation costs $O(N b)$ oracle calls. Two exact algorithmic accelerations make selection practical on large wireless scenes:
+\begin{itemize}
+    \item \textbf{Lazy Greedy (CELF)~\cite{minoux1978accelerated}:} By submodularity, marginal gains are non-increasing across iterations ($\Delta_F(e \mid S_t) \le \Delta_F(e \mid S_{t'})$ for $t \ge t'$). Maintaining a max-heap of cached upper bounds $u(e)$ and re-evaluating only the top candidate until its refreshed gain remains $\ge$ the second-highest bound is \emph{provably exact}---it returns the identical sequence of elements as standard greedy while typically reducing oracle evaluations by $10\times$--$100\times$.
+    \item \textbf{Sparse $k$-NN Graphs and Sherman--Morrison Updates:} For $F_{\mathrm{FL}}$, storing the full $N \times N$ similarity matrix is $O(N^2)$; restricting similarities to each user's $k$-nearest neighbors reduces memory to $O(Nk)$ while preserving submodularity. For $F_{\mathrm{D}}$, maintaining $M(S_t)^{-1}$ via rank-1 Sherman--Morrison updates,
+    \begin{equation*}
+        M(S_t)^{-1} = M(S_{t-1})^{-1} - \frac{M(S_{t-1})^{-1} \phi_{v_t} \phi_{v_t}^\top M(S_{t-1})^{-1}}{\lambda + \phi_{v_t}^\top M(S_{t-1})^{-1} \phi_{v_t}},
+    \end{equation*}
+    computes all marginal gains~\eqref{eq:dopt_gain} in $O(N d^2)$ time per step (or faster under Lazy Greedy) with only $O(N d + d^2)$ memory.
+\end{itemize}
+
+\subsection{Farthest-First Traversal for Minimax \texorpdfstring{$k$}{k}-Center}
+
+To solve the $k$-center objective~\eqref{eq:kcenter_obj}, we use \emph{Farthest-First Traversal} (Gonzalez's algorithm~\cite{gonzalez1985clustering}): initialize $S_1 = \{v_1\}$ with an arbitrary (or centroid) user, and for $t = 2, \dots, b$, select the user currently farthest from the selected set,
+\begin{equation*}
+    v_t \in \arg\max_{u \in \mathcal{U}} \min_{v \in S_{t-1}} d(z_u, z_v), \qquad S_t = S_{t-1} \cup \{v_t\}.
+\end{equation*}
+This requires only $O(N b)$ distance evaluations and $O(N)$ memory (tracking each user's current distance to $S_t$), with no $N \times N$ matrix construction.
+
+\begin{theorem}[$2$-Approximation for $k$-Center~\cite{gonzalez1985clustering}]\label{thm:kcenter}
+If $d$ is a metric (satisfying symmetry and the triangle inequality), Farthest-First Traversal produces a subset $S_b$ with covering radius $r(S_b) \le 2\, r(S^*)$, where $r(S^*) = \min_{|S| \le b} r(S)$.
+\end{theorem}
+\begin{proof}
+Let $v_{b+1} \in \arg\max_{u \in \mathcal{U}} \min_{v \in S_b} d(z_u, z_v)$, so that $r(S_b) = \min_{v \in S_b} d(z_{v_{b+1}}, z_v)$. By the greedy rule, every pair of distinct points $v_i, v_j$ ($i < j$) in the $(b+1)$-element set $T = S_b \cup \{v_{b+1}\}$ satisfies $d(z_{v_i}, z_{v_j}) \ge r(S_b)$, since $v_j$ was chosen when $v_i \in S_{j-1}$ and the covering radius is non-increasing. Now consider any optimal $b$-subset $S^*$. Partitioning $\mathcal{U}$ into $b$ Voronoi clusters around $S^*$, by the pigeonhole principle at least two distinct elements $v_i, v_j \in T$ must be assigned to the same center $c^* \in S^*$. By the triangle inequality,
+\begin{equation*}
+    r(S_b) \le d(z_{v_i}, z_{v_j}) \le d(z_{v_i}, z_{c^*}) + d(z_{c^*}, z_{v_j}) \le r(S^*) + r(S^*) = 2\, r(S^*).
+\end{equation*}
+\end{proof}
+
+\subsection{Convex Relaxations and Instance-Specific Optimality Certificates}
+
+While worst-case guarantees such as $(1 - 1/e)$ and $2$-approximation are useful theoretical baselines, they can be overly conservative on real wireless scenes. To certify how close our discrete greedy solutions are to the true global optimum on a given environment, we formulate convex relaxations that provide computable \emph{a posteriori} upper bounds.
+
+\paragraph{LP Relaxation of Facility Location.}
+The Facility Location problem~\eqref{eq:fl_obj} can be written exactly as an integer linear program (ILP) using binary selection variables $y_v \in \{0,1\}$ (whether user $v$ is selected) and assignment variables $x_{uv} \in \{0,1\}$ (whether user $u$ is represented by $v$):
+\begin{align}
+    \max_{x, y} \quad & \sum_{u \in \mathcal{U}} \sum_{v \in \mathcal{U}} s_{uv} x_{uv} \label{eq:fl_lp} \\
+    \text{s.t.} \quad & \sum_{v \in \mathcal{U}} x_{uv} = 1 \quad \forall u \in \mathcal{U}, \qquad 0 \le x_{uv} \le y_v \quad \forall u,v \in \mathcal{U}, \nonumber \\
+    & \sum_{v \in \mathcal{U}} y_v \le b, \qquad y_v \in [0, 1] \quad \forall v \in \mathcal{U}. \nonumber
+\end{align}
+Relaxing the integrality constraints $y_v, x_{uv} \in \{0,1\}$ to $[0,1]$ yields the linear program~\eqref{eq:fl_lp}, whose optimal value $F_{\mathrm{LP}}^*$ satisfies
+\begin{equation*}
+    F_{\mathrm{FL}}(S_{\mathrm{greedy}}) \le F_{\mathrm{FL}}(S^*) \le F_{\mathrm{LP}}^*.
+\end{equation*}
+On moderate candidate pools (or over spatially aggregated super-users), solving~\eqref{eq:fl_lp} certifies an exact relative optimality gap $\epsilon_{\mathrm{FL}} \triangleq 1 - F_{\mathrm{FL}}(S_{\mathrm{greedy}})/F_{\mathrm{LP}}^*$.
+
+\paragraph{Continuous Relaxation of D-Optimal Design via Frank--Wolfe.}
+Unlike the $O(N^2)$-variable LP~\eqref{eq:fl_lp}, the D-Optimal problem admits a smooth \emph{concave} continuous relaxation that scales cleanly to large $N$. Relaxing indicator variables $w_u \in \{0,1\}$ to the capped simplex $\mathcal{W}_b \triangleq \{w \in [0,1]^N : \sum_{u=1}^N w_u \le b\}$, we solve
+\begin{equation}
+    \max_{w \in \mathcal{W}_b} \; \tilde{F}_{\mathrm{D}}(w) \triangleq \log\det\!\left(I_d + \frac{1}{\lambda} \sum_{u=1}^N w_u \phi_u \phi_u^\top\right).
+    \label{eq:dopt_cvx}
+\end{equation}
+Since $\log\det(M)$ is concave on the positive definite cone~\cite{boyd2004convex} and $M(w) = I_d + \lambda^{-1}\sum_{u=1}^N w_u \phi_u \phi_u^\top$ is affine in $w$, problem~\eqref{eq:dopt_cvx} is a convex optimization problem. We solve it using the \emph{Frank--Wolfe (conditional gradient)} algorithm~\cite{jaggi2013revisiting}. At iterate $w^{(t)}$, the gradient has closed-form coordinates
+\begin{equation*}
+    \big[\nabla \tilde{F}_{\mathrm{D}}(w^{(t)})\big]_u = \frac{1}{\lambda}\, \phi_u^\top M(w^{(t)})^{-1} \phi_u, \qquad u = 1, \dots, N.
+\end{equation*}
+Crucially, because $\mathcal{W}_b$ is the capped simplex, the Frank--Wolfe linear maximization oracle $s^{(t)} \in \arg\max_{s \in \mathcal{W}_b} \langle \nabla \tilde{F}_{\mathrm{D}}(w^{(t)}), s \rangle$ reduces to a simple top-$b$ selection: setting $s_u^{(t)} = 1$ for the $b$ indices with the largest gradient entries and $0$ otherwise ($O(N d^2 + N \log b)$ per iteration). We then update $w^{(t+1)} = (1 - \gamma_t) w^{(t)} + \gamma_t s^{(t)}$ via exact line search or $\gamma_t = 2/(t+2)$.
+
+\begin{proposition}[Computable Frank--Wolfe Optimality Certificate]\label{prop:fw_cert}
+For any iterate $w^{(t)} \in \mathcal{W}_b$ of Frank--Wolfe applied to~\eqref{eq:dopt_cvx}, define the duality gap $g(w^{(t)}) \triangleq \max_{s \in \mathcal{W}_b} \langle \nabla \tilde{F}_{\mathrm{D}}(w^{(t)}),\, s - w^{(t)} \rangle$. Then for any discrete subset $S \subseteq \mathcal{U}$ with $|S| \le b$,
+\begin{equation*}
+    F_{\mathrm{D}}(S) \le F_{\mathrm{D}}(S^*) \le \tilde{F}_{\mathrm{D}}(w^*) \le \tilde{F}_{\mathrm{D}}(w^{(t)}) + g(w^{(t)}).
+\end{equation*}
+\end{proposition}
+\begin{proof}
+Since every binary indicator vector $\mathbf{1}_S$ with $|S| \le b$ belongs to $\mathcal{W}_b$, we have $F_{\mathrm{D}}(S^*) \le \tilde{F}_{\mathrm{D}}(w^*)$. By concavity of $\tilde{F}_{\mathrm{D}}$, for any $w^{(t)} \in \mathcal{W}_b$,
+\begin{equation*}
+    \tilde{F}_{\mathrm{D}}(w^*) \le \tilde{F}_{\mathrm{D}}(w^{(t)}) + \langle \nabla \tilde{F}_{\mathrm{D}}(w^{(t)}),\, w^* - w^{(t)} \rangle \le \tilde{F}_{\mathrm{D}}(w^{(t)}) + \max_{s \in \mathcal{W}_b} \langle \nabla \tilde{F}_{\mathrm{D}}(w^{(t)}),\, s - w^{(t)} \rangle.
+\end{equation*}
+\end{proof}
+
+Proposition~\ref{prop:fw_cert} allows us to certify an exact upper bound on the discrete D-Optimal objective at full candidate-pool scale ($N \sim 10^4$--$10^5$), and also provides a continuous fractional solution $w^{(t)}$ that can be rounded (e.g., via top-$b$ or randomized pipage rounding) as an additional optimization baseline alongside greedy selection.
+
+\section{Diagnostic User-Selection Experiments}
+
+Before evaluating the proposed contextual-embedding Facility Location objective, we establish diagnostic baselines that isolate the effect of simple coverage. We use the Indianapolis DeepMIMO environment with three transmitters. A fixed user split supplies $66{,}875$ candidate tx--rx links and $16{,}607$ held-out evaluation links. Each method selects $b=3{,}344$ candidate links ($5\%$), with the budget allocated proportionally across transmitters, and fine-tunes the same pretrained MultiPathFormer checkpoint for $100$ epochs. We repeat selection and adaptation for seeds $\{0,11,39\}$ and evaluate the best checkpoint without teacher forcing on the common held-out set.
+
+The four diagnostic selectors are: (i) a compact spatial cluster around a random anchor, representing intentionally poor coverage; (ii) uniform random sampling; (iii) farthest-first spatial coverage in receiver-coordinate space; and (iv) farthest-first coverage in the standardized Environmental RAG space after PCA retains $95\%$ of its variance. These are motivation and controlled baselines rather than the final submodular method.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{figures/selection_maps_city_15_indianapolis_3p5_tx1_seed0.pdf}
+    \caption{Top-down selected-user locations for transmitter 1 and seed 0. Light points are the $22{,}150$ candidate tx--rx links for this transmitter, gray polygons are buildings, the star marks the transmitter, and colored points are the $1{,}108$ selected links. The total budget is $3{,}344$ across all three transmitters. Spatial coverage produces nearly uniform geometric spacing, whereas Environmental RAG coverage is uniform in feature space and therefore need not be spatially uniform.}
+    \label{fig:diagnostic_selection_maps}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\caption{Held-out autoregressive performance after fine-tuning on diagnostic selections. Entries are mean $\pm$ sample standard deviation over three selection/training seeds. Delay is in $\mu$s, power in dB, and angles in degrees. Lower is better except for interaction accuracy and F1.}
+\label{tab:diagnostic_selection_results}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrr}
+\hline
+Selector & Delay MAE $\downarrow$ & Power MAE $\downarrow$ & AoA azimuth MAE $\downarrow$ & AoD azimuth MAE $\downarrow$ & Interaction accuracy $\uparrow$ & Interaction F1 $\uparrow$ \\
+\hline
+Compact spatial cluster & $0.1648 \pm 0.0121$ & $12.353 \pm 0.998$ & $61.38 \pm 3.37$ & $58.81 \pm 1.86$ & $0.8767 \pm 0.0180$ & $0.8209 \pm 0.0147$ \\
+Uniform random & $0.0831 \pm 0.0004$ & $4.395 \pm 0.123$ & $38.19 \pm 0.12$ & $40.44 \pm 0.04$ & $0.9288 \pm 0.0002$ & $0.8886 \pm 0.0003$ \\
+Environmental RAG coverage & $0.0829 \pm 0.0006$ & $4.615 \pm 0.045$ & $37.60 \pm 0.15$ & $40.30 \pm 0.14$ & $0.9279 \pm 0.0004$ & $0.8875 \pm 0.0007$ \\
+Spatial coverage & $\mathbf{0.0816 \pm 0.0005}$ & $\mathbf{4.346 \pm 0.049}$ & $\mathbf{36.74 \pm 0.23}$ & $\mathbf{39.35 \pm 0.06}$ & $\mathbf{0.9293 \pm 0.0004}$ & $\mathbf{0.8893 \pm 0.0004}$ \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:diagnostic_selection_results} shows that coverage is essential: concentrating the entire budget in one compact region approximately doubles delay MAE and nearly triples power MAE relative to the other selectors. Spatial coverage is the strongest simple baseline and is best on all reported metrics, although its advantage over random sampling is modest. Environmental coverage improves delay and angular errors over random sampling but worsens power and interaction metrics, indicating that unweighted Euclidean distance in the raw RAG-derived PCA space is not uniformly aligned with every prediction target.
+
+\paragraph{Does the large budget obscure differences?}
+This is a plausible contributor. Although the budget is only $5\%$ of the candidate pool, proportional allocation yields $1{,}108$, $1{,}123$, and $1{,}113$ selected links for the three transmitters. On the dense receiver grid, more than one thousand selections per transmitter already give random sampling broad spatial coverage, as visible in Figure~\ref{fig:diagnostic_selection_maps}. Spatial and environmental coverage can therefore be near the diminishing-returns regime, compressing their downstream differences. This does not fully explain the result: environmental Euclidean distance may also emphasize feature variance that is weakly related to power or interaction prediction, while receiver coordinates are a particularly strong prior in this scene. A budget learning curve is needed to distinguish these explanations. We will therefore compare contextual Facility Location against the same baselines at multiple matched budgets, with particular emphasis on smaller budgets where representation quality should matter most.
+
+\begin{thebibliography}{16}
+
+\bibitem{guda2026multipathformer}
+B.~Guda, K.~Sze, and C.~Joe-Wong,
+``MultiPathFormer: Towards a foundation model for multipath wireless propagation,''
+\emph{arXiv preprint arXiv:2608.05076}, 2026.
+
+\bibitem{hoydis2023sionna}
+J.~Hoydis, F.~A\"it~Aoudia, S.~Cammerer, M.~Nimier-David, N.~Binder, G.~Marcus, and A.~Keller,
+``Sionna RT: Differentiable ray tracing for radio propagation modeling,''
+in \emph{Proc. IEEE Globecom Workshops (GC Wkshps)}, 2023, pp. 317--321.
+
+\bibitem{alkhateeb2019deepmimo}
+A.~Alkhateeb,
+``DeepMIMO: A generic deep learning dataset for millimeter wave and massive MIMO applications,''
+\emph{arXiv preprint arXiv:1902.06435}, 2019.
+
+\bibitem{alikhani2024lwm}
+S.~Alikhani, G.~Charan, and A.~Alkhateeb,
+``Large wireless model (LWM): A foundation model for wireless channels,''
+\emph{arXiv preprint arXiv:2411.08872}, 2024.
+
+\bibitem{liu2025wifo}
+B.~Liu, S.~Gao, X.~Liu, X.~Cheng, and L.~Yang,
+``WiFo: Wireless foundation model for channel prediction,''
+\emph{Science China Information Sciences}, vol.~68, no.~6, p.~162302, 2025.
+
+\bibitem{yu2024channelgpt}
+L.~Yu, L.~Shi, J.~Zhang, J.~Wang, Z.~Zhang, Y.~Zhang, and G.~Liu,
+``ChannelGPT: A large model to generate digital twin channel for 6G environment intelligence,''
+\emph{arXiv preprint arXiv:2410.13379}, 2024.
+
+\bibitem{yang2025wirelessgpt}
+T.~Yang, P.~Zhang, M.~Zheng, Y.~Shi, L.~Jing, J.~Huang, and N.~Li,
+``WirelessGPT: A generative pre-trained multi-task learning framework for wireless communication,''
+\emph{IEEE Network}, 2025.
+
+\bibitem{bommasani2021foundation}
+R.~Bommasani et al.,
+``On the opportunities and risks of foundation models,''
+\emph{arXiv preprint arXiv:2108.07258}, 2021.
+
+\bibitem{sener2018active}
+O.~Sener and S.~Savarese,
+``Active learning for convolutional neural networks: A core-set approach,''
+in \emph{Proc. International Conference on Learning Representations (ICLR)}, 2018.
+
+\bibitem{nemhauser1978analysis}
+G.~L.~Nemhauser, L.~A.~Wolsey, and M.~L.~Fisher,
+``An analysis of approximations for maximizing submodular set functions---I,''
+\emph{Mathematical Programming}, vol.~14, no.~1, pp. 265--294, 1978.
+
+\bibitem{minoux1978accelerated}
+M.~Minoux,
+``Accelerated greedy algorithms for maximizing submodular set functions,''
+in \emph{Optimization Techniques}, Springer, 1978, pp. 234--243.
+
+\bibitem{gonzalez1985clustering}
+T.~F.~Gonzalez,
+``Clustering to minimize the maximum intercluster distance,''
+\emph{Theoretical Computer Science}, vol.~38, pp. 293--306, 1985.
+
+\bibitem{kiefer1960equivalence}
+J.~Kiefer and J.~Wolfowitz,
+``The equivalence of two extremum problems,''
+\emph{Canadian Journal of Mathematics}, vol.~12, pp. 363--366, 1960.
+
+\bibitem{pukelsheim2006optimal}
+F.~Pukelsheim,
+\emph{Optimal Design of Experiments}.
+SIAM, 2006.
+
+\bibitem{boyd2004convex}
+S.~Boyd and L.~Vandenberghe,
+\emph{Convex Optimization}.
+Cambridge University Press, 2004.
+
+\bibitem{jaggi2013revisiting}
+M.~Jaggi,
+``Revisiting Frank--Wolfe: Projection-free sparse convex optimization,''
+in \emph{Proc. International Conference on Machine Learning (ICML)}, 2013, pp. 427--435.
+
+\end{thebibliography}
+
+\end{document}

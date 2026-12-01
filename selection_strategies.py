@@ -1,7 +1,8 @@
 """Reproducible label-free user-selection baselines.
 
-All selectors operate only on receiver coordinates or pre-acquisition scene
-features. They never inspect multipath targets, interaction labels, or LoS state.
+All selectors operate only on receiver coordinates, transmitter coordinates,
+or pre-acquisition scene features. They never inspect multipath targets,
+interaction labels, or LoS state.
 """
 
 from __future__ import annotations
@@ -111,7 +112,7 @@ def standardize_environment_features(features, pca_variance=0.95):
         "standardized_dimension": int(standardized.shape[1]),
         "pca_variance": None,
     }
-    if pca_variance is None or pca_variance >= 1.0:
+    if pca_variance is None or pca_variance >= 1.0 or len(standardized) <= 1:
         return standardized, metadata
     if not 0 < pca_variance < 1:
         raise ValueError("pca_variance must lie in (0, 1], or be None")
@@ -121,20 +122,64 @@ def standardize_environment_features(features, pca_variance=0.95):
     return transformed.astype(np.float32), metadata
 
 
-def select_user_indices(
+def _group_by_transmitter(transmitter_positions, decimals=3):
+    """Group candidate indices deterministically by unique rounded tx_pos."""
+    tx_pos = _validate_features(transmitter_positions, "transmitter_positions")
+    rounded = np.round(tx_pos, decimals=decimals)
+    groups = defaultdict(list)
+    for idx, row in enumerate(rounded):
+        groups[tuple(float(v) for v in row)].append(idx)
+    return [
+        (tx_key, np.asarray(indices, dtype=np.int64))
+        for tx_key, indices in sorted(groups.items(), key=lambda item: item[0])
+    ]
+
+
+def _allocate_group_budgets(group_sizes, total_budget):
+    """Allocate integer budgets proportionally via largest-remainder (Hamilton) rounding."""
+    sizes = np.asarray(group_sizes, dtype=np.int64)
+    total_candidates = int(sizes.sum())
+    if not 1 <= total_budget <= total_candidates:
+        raise ValueError(f"budget must lie in [1, {total_candidates}], got {total_budget}")
+
+    exact = sizes * (total_budget / total_candidates)
+    budgets = np.floor(exact).astype(np.int64)
+    # Guarantee at least 1 user per non-empty TX when budget allows
+    if total_budget >= len(sizes):
+        zero_mask = (budgets == 0) & (sizes > 0)
+        budgets[zero_mask] = 1
+
+    # Adjust to match total_budget exactly while respecting [0, sizes]
+    diff = total_budget - int(budgets.sum())
+    remainders = exact - np.floor(exact)
+    if diff > 0:
+        order = np.argsort(-remainders, kind="stable")
+        for idx in order:
+            if diff == 0:
+                break
+            if budgets[idx] < sizes[idx]:
+                budgets[idx] += 1
+                diff -= 1
+    elif diff < 0:
+        order = np.argsort(remainders, kind="stable")
+        for idx in order:
+            if diff == 0:
+                break
+            if budgets[idx] > 1:
+                budgets[idx] -= 1
+                diff += 1
+    return budgets.tolist()
+
+
+def _select_single_pool(
     strategy,
-    receiver_positions,
+    positions,
     budget,
-    seed=42,
+    seed,
     environment_features=None,
     pca_variance=0.95,
 ):
-    """Select candidate-local indices using one of four diagnostic baselines."""
-    if strategy not in SELECTION_STRATEGIES:
-        raise ValueError(f"unknown strategy {strategy!r}; choose from {SELECTION_STRATEGIES}")
-    positions = _validate_features(receiver_positions, "receiver_positions")
-    if not 1 <= budget <= len(positions):
-        raise ValueError(f"budget must lie in [1, {len(positions)}]")
+    """Run one of the four diagnostic selectors on a single-TX candidate pool."""
     rng = np.random.default_rng(seed)
     metadata = {}
 
@@ -160,6 +205,85 @@ def select_user_indices(
         metadata.update(feature_metadata)
 
     return np.asarray(selected, dtype=np.int64), metadata
+
+
+def select_user_indices(
+    strategy,
+    receiver_positions,
+    budget,
+    seed=42,
+    environment_features=None,
+    pca_variance=0.95,
+    transmitter_positions=None,
+):
+    """Select candidate-local indices using one of four diagnostic baselines.
+
+    When ``transmitter_positions`` contains multiple unique transmitters, the
+    budget is allocated proportionally across transmitters and each transmitter
+    pool is selected independently. This prevents multi-TX scenes with shared
+    RX coordinates from starving individual transmitters under spatial k-center.
+    """
+    if strategy not in SELECTION_STRATEGIES:
+        raise ValueError(f"unknown strategy {strategy!r}; choose from {SELECTION_STRATEGIES}")
+    positions = _validate_features(receiver_positions, "receiver_positions")
+    if not 1 <= budget <= len(positions):
+        raise ValueError(f"budget must lie in [1, {len(positions)}]")
+
+    if transmitter_positions is not None:
+        if len(transmitter_positions) != len(positions):
+            raise ValueError("transmitter_positions and receiver_positions must have the same length")
+        groups = _group_by_transmitter(transmitter_positions)
+    else:
+        groups = None
+
+    if groups is None or len(groups) <= 1:
+        return _select_single_pool(
+            strategy,
+            positions,
+            budget,
+            seed=seed,
+            environment_features=environment_features,
+            pca_variance=pca_variance,
+        )
+
+    group_sizes = [len(indices) for _, indices in groups]
+    group_budgets = _allocate_group_budgets(group_sizes, budget)
+    child_seeds = np.random.SeedSequence(seed).spawn(len(groups))
+
+    selected_parts = []
+    per_tx_meta = []
+    for (tx_key, group_indices), group_budget, child_ss in zip(groups, group_budgets, child_seeds):
+        if group_budget == 0:
+            continue
+        child_seed = int(child_ss.generate_state(1)[0])
+        group_env = environment_features[group_indices] if environment_features is not None else None
+        local_sel, group_meta = _select_single_pool(
+            strategy,
+            positions[group_indices],
+            group_budget,
+            seed=child_seed,
+            environment_features=group_env,
+            pca_variance=pca_variance,
+        )
+        global_sel = group_indices[local_sel]
+        selected_parts.append(global_sel)
+        per_tx_meta.append(
+            {
+                "tx_pos": list(tx_key),
+                "candidate_count": int(len(group_indices)),
+                "budget_count": int(group_budget),
+                "child_seed": child_seed,
+                **group_meta,
+            }
+        )
+
+    selected = np.concatenate(selected_parts).astype(np.int64)
+    metadata = {
+        "selection_scope": "per_transmitter_proportional",
+        "num_transmitters": int(len(groups)),
+        "per_tx_selection": per_tx_meta,
+    }
+    return selected, metadata
 
 
 def build_environment_feature_matrix(
