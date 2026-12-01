@@ -88,6 +88,18 @@ def parse_args():
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument(
+        "--finetune-scope",
+        choices=("full", "heads"),
+        default="full",
+        help="Train the full model or only the prediction heads while keeping the backbone frozen.",
+    )
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        default=None,
+        help="Optimizer learning rate. Defaults to 2e-5 for full tuning and 2e-4 for head-only tuning.",
+    )
+    parser.add_argument(
         "--max-train-batches",
         type=int,
         default=None,
@@ -139,6 +151,38 @@ def parse_args():
     parser.add_argument("--no-material-features", dest="use_material_features", action="store_false")
     parser.set_defaults(use_material_features=True)
     return parser.parse_args()
+
+
+def configure_finetune_scope(model, scope):
+    """Set trainable parameters and return a compact parameter-count summary."""
+    if scope == "full":
+        model.requires_grad_(True)
+    elif scope == "heads":
+        model.requires_grad_(False)
+        head_modules = (
+            model.backbone.out,
+            model.backbone.out_delay,
+            model.backbone.out_power,
+            model.backbone.interaction_head,
+            model.backbone.pathcount_head,
+            model.first_delay_residual_head,
+            model.first_power_residual_head,
+        )
+        for module in head_modules:
+            module.requires_grad_(True)
+    else:
+        raise ValueError(f"Unknown finetune scope: {scope}")
+
+    total = sum(parameter.numel() for parameter in model.parameters())
+    trainable = sum(
+        parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+    )
+    return {
+        "finetune_scope": scope,
+        "total_parameters": int(total),
+        "trainable_parameters": int(trainable),
+        "trainable_fraction": float(trainable / total),
+    }
 
 
 def build_single_scenario_datasets(scenario, args, config):
@@ -265,7 +309,9 @@ def run_scenario(args):
     config = {
         "BATCH_SIZE": args.batch_size,
         "PAD_VALUE": 0,
-        "LR": 2e-5,
+        "LR": args.learning_rate
+        if args.learning_rate is not None
+        else (2e-4 if args.finetune_scope == "heads" else 2e-5),
         "epochs": args.epochs,
         "interaction_weight": 0.01,
         "experiment": f"first_step_residual_corridor_finetune_{experiment_suffix}",
@@ -275,6 +321,8 @@ def run_scenario(args):
         "time_step_weighted": False,
         "TARGET_NOISE_PROB": args.noise_prob,
         "TARGET_NOISE_PARAMS": None,
+        "frozen_backbone_eval": args.finetune_scope == "heads",
+        "checkpoint_interval": 10 if args.finetune_scope == "heads" else 1,
     }
 
     base_train, train_data, val_data, train_loader, val_loader, prompt_dim, selection_info = build_single_scenario_datasets(
@@ -304,7 +352,17 @@ def run_scenario(args):
         f"(best_val_loss={pretrained_best_loss.item() if hasattr(pretrained_best_loss, 'item') else pretrained_best_loss})"
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config["LR"])
+    parameter_info = configure_finetune_scope(model, args.finetune_scope)
+    print(
+        f"Finetune scope={args.finetune_scope}: "
+        f"{parameter_info['trainable_parameters']:,}/{parameter_info['total_parameters']:,} "
+        f"parameters trainable ({parameter_info['trainable_fraction']:.2%}), "
+        f"lr={config['LR']:g}"
+    )
+    trainable_parameters = [
+        parameter for parameter in model.parameters() if parameter.requires_grad
+    ]
+    optimizer = torch.optim.AdamW(trainable_parameters, lr=config["LR"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=25, T_mult=1, eta_min=1e-8)
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
@@ -312,7 +370,11 @@ def run_scenario(args):
         args.checkpoint_dir,
         f"{config['experiment']}_best_model_checkpoint.pth",
     )
-    resume_checkpoint_path = get_resume_checkpoint_path(finetuned_checkpoint_path)
+    resume_checkpoint_path = (
+        None
+        if args.finetune_scope == "heads"
+        else get_resume_checkpoint_path(finetuned_checkpoint_path)
+    )
 
     checkpoint_used_for_eval = args.pretrained_checkpoint
     best_loss_for_eval = pretrained_best_loss
@@ -384,6 +446,8 @@ def run_scenario(args):
         "prompt_dim": prompt_dim,
         "use_material_features": args.use_material_features,
         "noise_prob": args.noise_prob,
+        "learning_rate": config["LR"],
+        **parameter_info,
         **selection_info,
         "train_samples": len(train_data),
         "val_samples": len(val_data),

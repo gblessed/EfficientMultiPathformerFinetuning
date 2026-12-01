@@ -470,6 +470,10 @@ def train_with_interactions(model, train_loader, val_loader, config, train_data,
 
     for epoch in range(start_epoch, config["epochs"]):
         model.train()
+        if config.get("frozen_backbone_eval", False):
+            # Keep dropout disabled in the frozen feature extractor while the
+            # prediction heads remain in training mode.
+            model.backbone.eval()
         train_losses = []
         for prompts, paths, path_lengths, interactions, env, env_prop, path_padding_mask, first_step_baselines in tqdm(train_loader, desc=f"Epoch {epoch} [Train]", leave=False):
             prompts = prompts.cuda()
@@ -555,28 +559,34 @@ def train_with_interactions(model, train_loader, val_loader, config, train_data,
 
         # if avg_val_loss < best_val_loss:
         #     best_val_loss = avg_val_loss
-        torch.save(
-            {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": scheduler.state_dict(),
-                "best_val_loss": torch.tensor(best_val_loss),
-            },
-            checkpoint_path,
+        checkpoint_interval = max(1, int(config.get("checkpoint_interval", 1)))
+        should_checkpoint = (
+            (epoch + 1) % checkpoint_interval == 0
+            or (epoch + 1) == config["epochs"]
         )
         updated_best_val_loss = 0
-        if resume_checkpoint_path is not None:
+        if should_checkpoint:
             torch.save(
                 {
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "scheduler_state_dict": scheduler.state_dict(),
-                    "best_val_loss": torch.tensor(updated_best_val_loss),
+                    "best_val_loss": torch.tensor(best_val_loss),
                 },
-                resume_checkpoint_path,
+                checkpoint_path,
             )
+            if resume_checkpoint_path is not None:
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "model_state_dict": model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scheduler_state_dict": scheduler.state_dict(),
+                        "best_val_loss": torch.tensor(updated_best_val_loss),
+                    },
+                    resume_checkpoint_path,
+                )
 
 
 all_scenarios = ['city_23_beijing_3p5', 'city_91_xiangyang_3p5', 'city_17_seattle_3p5_s', 'city_12_fortworth_3p5', 'city_92_sãopaulo_3p5', 'city_35_san_francisco_3p5', 'city_10_florida_villa_7gp_1758095156175', 'city_19_oklahoma_3p5_s', 'city_74_chiyoda_3p5'][1:]
