@@ -354,20 +354,24 @@ Since every binary indicator vector $\mathbf{1}_S$ with $|S| \le b$ belongs to $
 
 Proposition~\ref{prop:fw_cert} allows us to certify an exact upper bound on the discrete D-Optimal objective at full candidate-pool scale ($N \sim 10^4$--$10^5$), and also provides a continuous fractional solution $w^{(t)}$ that can be rounded (e.g., via top-$b$ or randomized pipage rounding) as an additional optimization baseline alongside greedy selection.
 
-\section{Diagnostic User-Selection Experiments}
+\section{User-Selection Experiments}
 
-Before evaluating the proposed contextual-embedding Facility Location objective, we establish diagnostic baselines that isolate the effect of simple coverage. We use the Indianapolis DeepMIMO environment with three transmitters. A fixed user split supplies $66{,}875$ candidate tx--rx links and $16{,}607$ held-out evaluation links. Each method selects $b=3{,}344$ candidate links ($5\%$), with the budget allocated proportionally across transmitters, and fine-tunes the same pretrained MultiPathFormer checkpoint for $100$ epochs. We repeat selection and adaptation for seeds $\{0,11,39\}$ and evaluate the best checkpoint without teacher forcing on the common held-out set.
+We first establish diagnostic baselines that isolate the effect of simple coverage, then evaluate the proposed contextual-embedding Facility Location objective at a more restrictive budget. We use the Indianapolis DeepMIMO environment with three transmitters. A fixed user split supplies $66{,}875$ candidate tx--rx links and $16{,}607$ held-out evaluation links.
+
+\subsection{Diagnostic Coverage Baselines at a 5\% Budget}
+
+Each diagnostic method selects $b=3{,}344$ candidate links ($5\%$), with the budget allocated proportionally across transmitters, and fine-tunes the same pretrained MultiPathFormer checkpoint for $100$ epochs. We repeat selection and adaptation for seeds $\{0,11,39\}$ and evaluate the best checkpoint without teacher forcing on the common held-out set.
 
 The four diagnostic selectors are: (i) a compact spatial cluster around a random anchor, representing intentionally poor coverage; (ii) uniform random sampling; (iii) farthest-first spatial coverage in receiver-coordinate space; and (iv) farthest-first coverage in the standardized Environmental RAG space after PCA retains $95\%$ of its variance. These are motivation and controlled baselines rather than the final submodular method.
 
-\begin{figure}[h]
+\begin{figure}[ht]
     \centering
     \includegraphics[width=\textwidth]{figures/selection_maps_city_15_indianapolis_3p5_tx1_seed0.pdf}
     \caption{Top-down selected-user locations for transmitter 1 and seed 0. Light points are the $22{,}150$ candidate tx--rx links for this transmitter, gray polygons are buildings, the star marks the transmitter, and colored points are the $1{,}108$ selected links. The total budget is $3{,}344$ across all three transmitters. Spatial coverage produces nearly uniform geometric spacing, whereas Environmental RAG coverage is uniform in feature space and therefore need not be spatially uniform.}
     \label{fig:diagnostic_selection_maps}
 \end{figure}
 
-\begin{table}[h]
+\begin{table}[ht]
 \centering
 \caption{Held-out autoregressive performance after fine-tuning on diagnostic selections. Entries are mean $\pm$ sample standard deviation over three selection/training seeds. Delay is in $\mu$s, power in dB, and angles in degrees. Lower is better except for interaction accuracy and F1.}
 \label{tab:diagnostic_selection_results}
@@ -389,6 +393,52 @@ Table~\ref{tab:diagnostic_selection_results} shows that coverage is essential: c
 
 \paragraph{Does the large budget obscure differences?}
 This is a plausible contributor. Although the budget is only $5\%$ of the candidate pool, proportional allocation yields $1{,}108$, $1{,}123$, and $1{,}113$ selected links for the three transmitters. On the dense receiver grid, more than one thousand selections per transmitter already give random sampling broad spatial coverage, as visible in Figure~\ref{fig:diagnostic_selection_maps}. Spatial and environmental coverage can therefore be near the diminishing-returns regime, compressing their downstream differences. This does not fully explain the result: environmental Euclidean distance may also emphasize feature variance that is weakly related to power or interaction prediction, while receiver coordinates are a particularly strong prior in this scene. A budget learning curve is needed to distinguish these explanations. We will therefore compare contextual Facility Location against the same baselines at multiple matched budgets, with particular emphasis on smaller budgets where representation quality should matter most.
+
+\subsection{Contextual-Embedding Facility Location at a 1\% Budget}
+\label{sec:contextual_fl_experiment}
+
+\paragraph{Contextual representation.}
+We next reduce the labeling budget to $b=669$ links ($1\%$ of the candidate pool). Under the target-codebook-available assumption stated in Section~\ref{sec:representation_validation}, we construct the complete standardized prompt for every candidate link and pass it through the frozen pretrained MultiPathFormer. For each user $u$, the representation is the $1024$-dimensional hidden state of a constant SOS path token conditioned on that prompt. We standardize these embeddings, fit PCA on a reproducible $10{,}000$-candidate sample, retain $95\%$ of the fit-sample variance, and transform all candidates to $362$ dimensions. Finally, every embedding is $\ell_2$-normalized. Thus, the selection representation matches the contextual representation that exhibited the strongest propagation alignment in Tables~\ref{tab:representation_lipschitz} and~\ref{tab:boundary_pairs}.
+
+\paragraph{Sparse Facility Location algorithm.}
+A dense $66{,}875\times66{,}875$ similarity matrix is unnecessary and memory intensive. We instead allocate the total budget proportionally across transmitters---$221$, $225$, and $223$ links---and solve a separate Facility Location problem within each transmitter pool. For each client user $u$, GPU-batched matrix multiplication finds its $k=128$ nearest candidate facilities in cosine similarity. On these directed neighbor edges we define
+\begin{equation}
+    s_{uv} = \frac{1 + z_u^\top z_v}{2} \in [0,1],
+    \qquad v \in \mathcal{N}_{128}(u),
+\end{equation}
+and set $s_{uv}=0$ outside the sparse graph. The implemented objective is therefore
+\begin{equation}
+    F_{\mathrm{sparse}}(S)
+    = \sum_{u\in\mathcal{U}} \max_{v\in S\cap\mathcal{N}_{128}(u)} s_{uv},
+    \label{eq:sparse_contextual_fl}
+\end{equation}
+with an empty maximum equal to zero. This remains a nonnegative monotone submodular Facility Location objective. We maximize it with cardinality-constrained greedy selection, using a max-heap for lazy marginal-gain evaluation and an inverted facility-to-client adjacency list so that accepting a facility updates only affected clients and their neighbors. The selected sets attain mean sparse-graph coverage of $0.931$, $0.941$, and $0.934$ in the three transmitter pools, respectively.
+
+\paragraph{Matched head-only fine-tuning protocol.}
+To make the low-budget comparison fast and isolate adaptation of the output mapping, all five selectors use seed $0$ and the same $669$-link budget. We freeze the transformer backbone and fine-tune only the path, delay, power, interaction, path-count, and first-step residual prediction heads: $6{,}314{,}003$ of $208{,}479{,}251$ parameters ($3.03\%$). Training uses $100$ epochs and learning rate $2\times10^{-4}$, followed by the same autoregressive evaluation on all $16{,}607$ held-out links. After selection, the fine-tuning First-Path Codebook is rebuilt using only the selected labeled subset for every method.
+
+\begin{table}[t]
+\centering
+\caption{Held-out autoregressive performance at a $1\%$ labeling budget with head-only fine-tuning. All entries are from the matched seed-$0$ run. Lower is better except for interaction accuracy and F1. Best values are bold.}
+\label{tab:contextual_fl_1pct}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrr}
+\hline
+Selector & Delay MAE $\downarrow$ & Power MAE $\downarrow$ & AoA az. MAE $\downarrow$ & AoA el. MAE $\downarrow$ & AoD az. MAE $\downarrow$ & Interaction acc. $\uparrow$ & Interaction F1 $\uparrow$ \\
+\hline
+Compact spatial cluster & 0.1792 & 12.487 & 65.32 & 11.22 & 68.24 & 0.8399 & 0.7837 \\
+Uniform random & 0.0948 & 5.382 & 48.35 & 7.34 & 50.69 & 0.9183 & 0.8700 \\
+Spatial coverage & 0.0965 & 5.456 & \textbf{46.78} & 7.25 & 50.18 & 0.9188 & 0.8711 \\
+Environmental RAG coverage & 0.0977 & 5.652 & 48.13 & 7.38 & \textbf{49.68} & 0.9151 & 0.8662 \\
+Contextual Facility Location & \textbf{0.0941} & \textbf{5.038} & 47.05 & \textbf{7.21} & 49.86 & \textbf{0.9200} & \textbf{0.8725} \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:contextual_fl_1pct} provides the first downstream validation of the representation diagnostics. Contextual Facility Location obtains the best delay MAE, power MAE, elevation MAE, interaction accuracy, and interaction F1. Relative to uniform random selection, it reduces delay MAE by $0.8\%$ and power MAE by $6.4\%$, while increasing interaction F1 from $0.8700$ to $0.8725$. Spatial coverage remains slightly better for AoA azimuth, and Environmental RAG coverage is slightly better for AoD azimuth, so contextual selection does not dominate every target. Nevertheless, its strongest improvement occurs in power---a quantity whose abrupt blockage-dependent variation is poorly represented by spatial distance alone---which is consistent with the smoother contextual geometry measured in Section~\ref{sec:representation_validation}.
+
+This pilot result should be interpreted with two limitations. First, it is a single-seed comparison and therefore does not yet establish variance or statistical significance. Second, selection is conditional on an available target First-Path Codebook; in this implementation that assumption is instantiated using the full candidate pool's first-path targets to construct selection prompts. Consequently, Table~\ref{tab:contextual_fl_1pct} is an oracle-codebook evaluation of the contextual selection rule, not yet a strictly label-free end-to-end result. Multi-seed experiments and a label-free or neutral-codebook ablation are required before making a definitive deployment claim.
 
 \begin{thebibliography}{16}
 
