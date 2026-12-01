@@ -16,3 +16,6 @@ __pycache__/
 *.pth
 *.pt
 *.zip
+
+# Cached contextual embeddings (regenerable, ~100 MB each)
+outputs/embedding_cache/

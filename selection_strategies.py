@@ -26,6 +26,15 @@ SELECTION_STRATEGIES = (
     "spatial_coverage",
     "environmental_coverage",
     "contextual_facility_location",
+    "contextual_d_optimal",
+    "contextual_hybrid",
+    "contextual_k_center",
+)
+CONTEXTUAL_STRATEGIES = (
+    "contextual_facility_location",
+    "contextual_d_optimal",
+    "contextual_hybrid",
+    "contextual_k_center",
 )
 
 
@@ -186,6 +195,8 @@ def _select_single_pool(
     facility_neighbors=128,
     facility_query_batch_size=512,
     facility_device=None,
+    dopt_lambda=1.0,
+    hybrid_alpha=0.5,
 ):
     """Run one selector on a single-transmitter candidate pool."""
     rng = np.random.default_rng(seed)
@@ -224,6 +235,46 @@ def _select_single_pool(
             device=facility_device,
         )
         metadata.update(facility_metadata)
+    elif strategy == "contextual_k_center":
+        if contextual_features is None:
+            raise ValueError("contextual_features are required for contextual_k_center")
+        # Euclidean distance between unit vectors is monotone in cosine
+        # distance, so this is Gonzalez farthest-first in cosine geometry.
+        normalized = _normalize_rows(_validate_features(contextual_features, "contextual features"))
+        selected = _farthest_point_indices(normalized, budget, seed)
+        cosine_to_selected = 1.0 - (normalized @ normalized[selected].T).max(axis=1)
+        metadata.update(
+            {
+                "k_center_space": "l2_normalized_contextual_embedding",
+                "k_center_radius_cosine": float(cosine_to_selected.max()),
+                "k_center_mean_cosine_distance": float(cosine_to_selected.mean()),
+            }
+        )
+    elif strategy == "contextual_d_optimal":
+        if contextual_features is None:
+            raise ValueError("contextual_features are required for contextual_d_optimal")
+        selected, dopt_metadata = _d_optimal_indices(
+            contextual_features,
+            budget,
+            lam=dopt_lambda,
+            n_neighbors=facility_neighbors,
+            query_batch_size=facility_query_batch_size,
+            device=facility_device,
+        )
+        metadata.update(dopt_metadata)
+    elif strategy == "contextual_hybrid":
+        if contextual_features is None:
+            raise ValueError("contextual_features are required for contextual_hybrid")
+        selected, hybrid_metadata = _hybrid_fl_d_optimal_indices(
+            contextual_features,
+            budget,
+            alpha=hybrid_alpha,
+            lam=dopt_lambda,
+            n_neighbors=facility_neighbors,
+            query_batch_size=facility_query_batch_size,
+            device=facility_device,
+        )
+        metadata.update(hybrid_metadata)
     else:
         raise ValueError(f"unsupported strategy: {strategy}")
 
@@ -242,6 +293,8 @@ def select_user_indices(
     facility_neighbors=128,
     facility_query_batch_size=512,
     facility_device=None,
+    dopt_lambda=1.0,
+    hybrid_alpha=0.5,
 ):
     """Select candidate-local indices using a diagnostic or contextual method.
 
@@ -275,6 +328,8 @@ def select_user_indices(
             facility_neighbors=facility_neighbors,
             facility_query_batch_size=facility_query_batch_size,
             facility_device=facility_device,
+            dopt_lambda=dopt_lambda,
+            hybrid_alpha=hybrid_alpha,
         )
 
     group_sizes = [len(indices) for _, indices in groups]
@@ -304,6 +359,8 @@ def select_user_indices(
             facility_neighbors=facility_neighbors,
             facility_query_batch_size=facility_query_batch_size,
             facility_device=facility_device,
+            dopt_lambda=dopt_lambda,
+            hybrid_alpha=hybrid_alpha,
         )
         global_sel = group_indices[local_sel]
         selected_parts.append(global_sel)
@@ -326,6 +383,171 @@ def select_user_indices(
     return selected, metadata
 
 
+def _resolve_device(device):
+    return torch.device(
+        device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+
+
+def _normalize_rows(values):
+    norms = np.linalg.norm(values, axis=1, keepdims=True)
+    return values / np.maximum(norms, 1e-8)
+
+
+def _build_sparse_cosine_graph(normalized, n_neighbors, query_batch_size, torch_device):
+    """Return each user's top-k cosine neighbors with similarity (cos + 1) / 2."""
+    if n_neighbors < 1:
+        raise ValueError("n_neighbors must be at least 1")
+    if query_batch_size < 1:
+        raise ValueError("query_batch_size must be at least 1")
+    database = torch.from_numpy(np.ascontiguousarray(normalized)).to(torch_device)
+    k = min(int(n_neighbors), len(normalized))
+    neighbor_parts = []
+    similarity_parts = []
+    with torch.inference_mode():
+        for start in range(0, len(normalized), query_batch_size):
+            query = database[start : start + query_batch_size]
+            cosine = query @ database.T
+            similarities, neighbors = torch.topk(
+                cosine, k=k, dim=1, largest=True, sorted=True
+            )
+            # Cosine lies in [-1, 1]; map it to a nonnegative submodular
+            # similarity while preserving neighbor ordering.
+            similarities = ((similarities + 1.0) * 0.5).clamp_(0.0, 1.0)
+            neighbor_parts.append(neighbors.cpu().numpy().astype(np.int32))
+            similarity_parts.append(similarities.cpu().numpy().astype(np.float32))
+    del database
+    return np.concatenate(neighbor_parts, axis=0), np.concatenate(similarity_parts, axis=0)
+
+
+class _SparseFacilityLocationState:
+    """Incremental marginal gains of sparse facility location.
+
+    ``gains[v]`` always equals F(S + v) - F(S) for the current set S. Accepting
+    a facility touches only clients connected to it through the inverted
+    facility-to-client adjacency list.
+    """
+
+    def __init__(self, neighbors, similarities):
+        self.neighbors = neighbors
+        self.similarities = similarities
+        self.n, self.k = neighbors.shape
+        self.covered = np.zeros(self.n, dtype=np.float64)
+        self.flat_similarities = similarities.reshape(-1)
+        flat_neighbors = neighbors.reshape(-1)
+        self.gains = np.bincount(
+            flat_neighbors, weights=self.flat_similarities, minlength=self.n
+        ).astype(np.float64)
+        self.inverse_order = np.argsort(flat_neighbors, kind="stable")
+        inverse_counts = np.bincount(flat_neighbors, minlength=self.n)
+        self.inverse_offsets = np.concatenate(([0], np.cumsum(inverse_counts)))
+
+    @property
+    def objective(self):
+        return float(self.covered.sum())
+
+    def add(self, facility):
+        start = self.inverse_offsets[facility]
+        stop = self.inverse_offsets[facility + 1]
+        for edge_position in self.inverse_order[start:stop]:
+            client = int(edge_position // self.k)
+            new_coverage = float(self.flat_similarities[edge_position])
+            old_coverage = self.covered[client]
+            if new_coverage <= old_coverage:
+                continue
+            row_similarities = self.similarities[client].astype(np.float64, copy=False)
+            decrements = np.maximum(row_similarities - old_coverage, 0.0)
+            decrements -= np.maximum(row_similarities - new_coverage, 0.0)
+            self.gains[self.neighbors[client]] -= decrements
+            self.covered[client] = new_coverage
+
+
+class _DOptimalState:
+    """Incremental gains of F_D(S) = log det(I + lambda^-1 sum_{v in S} z_v z_v^T).
+
+    ``leverage[u] = z_u^T M(S)^-1 z_u`` is maintained with rank-one
+    Sherman--Morrison updates, so each greedy step costs O(N d + d^2).
+    """
+
+    def __init__(self, normalized, lam, torch_device):
+        if lam <= 0:
+            raise ValueError("dopt lambda must be positive")
+        self.lam = float(lam)
+        self.z = torch.from_numpy(np.ascontiguousarray(normalized)).to(
+            torch_device, dtype=torch.float64
+        )
+        d = self.z.shape[1]
+        self.m_inv = torch.eye(d, dtype=torch.float64, device=torch_device)
+        self.leverage = (self.z * self.z).sum(dim=1)
+        self.objective = 0.0
+
+    def gains(self):
+        return torch.log1p(self.leverage.clamp_min(0.0) / self.lam).cpu().numpy()
+
+    def add(self, index):
+        z = self.z[index]
+        w = self.m_inv @ z
+        c = float(z @ w)
+        denom = self.lam + c
+        self.objective += float(np.log1p(c / self.lam))
+        projections = self.z @ w
+        self.leverage -= projections.square() / denom
+        self.m_inv -= torch.outer(w, w) / denom
+
+
+def _d_optimal_value(normalized, selected, lam):
+    """log det(I_d + Z^T Z / lam) computed as log det(I_b + Z Z^T / lam)."""
+    z = np.asarray(normalized[np.asarray(selected)], dtype=np.float64)
+    gram = np.eye(len(z)) + (z @ z.T) / lam
+    _, logdet = np.linalg.slogdet(gram)
+    return float(logdet)
+
+
+def _facility_value(neighbors, similarities, selected):
+    is_selected = np.zeros(len(neighbors), dtype=bool)
+    is_selected[np.asarray(selected)] = True
+    hit = np.where(is_selected[neighbors], similarities, 0.0)
+    coverage = hit.max(axis=1)
+    return float(coverage.sum()), float(coverage.mean())
+
+
+def _lazy_facility_location(state, budget):
+    """Exact lazy greedy (CELF) on a facility-location state."""
+    selected = np.empty(budget, dtype=np.int64)
+    unavailable = np.zeros(state.n, dtype=bool)
+    heap = [(-float(gain), facility) for facility, gain in enumerate(state.gains)]
+    heapq.heapify(heap)
+    for step in range(budget):
+        while True:
+            negative_stored_gain, facility = heapq.heappop(heap)
+            if unavailable[facility]:
+                continue
+            current_gain = float(state.gains[facility])
+            if not np.isclose(
+                -negative_stored_gain, current_gain, rtol=1e-10, atol=1e-10
+            ):
+                heapq.heappush(heap, (-current_gain, facility))
+                continue
+            break
+        selected[step] = facility
+        unavailable[facility] = True
+        state.add(facility)
+    return selected
+
+
+def _greedy_d_optimal(state, budget):
+    selected = np.empty(budget, dtype=np.int64)
+    unavailable = np.zeros(state.z.shape[0], dtype=bool)
+    for step in range(budget):
+        gains = state.gains()
+        gains[unavailable] = -np.inf
+        index = int(np.argmax(gains))
+        selected[step] = index
+        unavailable[index] = True
+        state.add(index)
+    return selected
+
+
 def _sparse_facility_location_indices(
     features,
     budget,
@@ -343,91 +565,126 @@ def _sparse_facility_location_indices(
     values = _validate_features(features, "contextual features")
     if not 1 <= budget <= len(values):
         raise ValueError(f"budget must lie in [1, {len(values)}]")
-    if n_neighbors < 1:
-        raise ValueError("n_neighbors must be at least 1")
-    if query_batch_size < 1:
-        raise ValueError("query_batch_size must be at least 1")
-
-    norms = np.linalg.norm(values, axis=1, keepdims=True)
-    normalized = values / np.maximum(norms, 1e-8)
-    torch_device = torch.device(
-        device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    normalized = _normalize_rows(values)
+    torch_device = _resolve_device(device)
+    neighbors, similarities = _build_sparse_cosine_graph(
+        normalized, n_neighbors, query_batch_size, torch_device
     )
-    database = torch.from_numpy(normalized).to(torch_device)
-    k = min(int(n_neighbors), len(values))
-    neighbor_parts = []
-    similarity_parts = []
-    with torch.inference_mode():
-        for start in range(0, len(values), query_batch_size):
-            query = database[start : start + query_batch_size]
-            cosine = query @ database.T
-            similarities, neighbors = torch.topk(
-                cosine, k=k, dim=1, largest=True, sorted=True
-            )
-            # Cosine lies in [-1, 1]; map it to a nonnegative submodular
-            # similarity while preserving neighbor ordering.
-            similarities = ((similarities + 1.0) * 0.5).clamp_(0.0, 1.0)
-            neighbor_parts.append(neighbors.cpu().numpy().astype(np.int32))
-            similarity_parts.append(similarities.cpu().numpy().astype(np.float32))
-    del database
-
-    neighbors = np.concatenate(neighbor_parts, axis=0)
-    similarities = np.concatenate(similarity_parts, axis=0)
-    covered = np.zeros(len(values), dtype=np.float64)
-    selected = np.empty(budget, dtype=np.int64)
-    unavailable = np.zeros(len(values), dtype=bool)
-    flat_neighbors = neighbors.reshape(-1)
-    flat_similarities = similarities.reshape(-1)
-    gains = np.bincount(
-        flat_neighbors,
-        weights=flat_similarities,
-        minlength=len(values),
-    ).astype(np.float64)
-
-    # Invert client -> neighbor edges once. Selecting a facility then touches
-    # only clients connected to it and updates only their neighboring gains.
-    inverse_order = np.argsort(flat_neighbors, kind="stable")
-    inverse_counts = np.bincount(flat_neighbors, minlength=len(values))
-    inverse_offsets = np.concatenate(([0], np.cumsum(inverse_counts)))
-    heap = [(-float(gain), facility) for facility, gain in enumerate(gains)]
-    heapq.heapify(heap)
-
-    for step in range(budget):
-        while True:
-            negative_stored_gain, facility = heapq.heappop(heap)
-            if unavailable[facility]:
-                continue
-            current_gain = float(gains[facility])
-            if not np.isclose(
-                -negative_stored_gain, current_gain, rtol=1e-10, atol=1e-10
-            ):
-                heapq.heappush(heap, (-current_gain, facility))
-                continue
-            break
-        selected[step] = facility
-        unavailable[facility] = True
-
-        start = inverse_offsets[facility]
-        stop = inverse_offsets[facility + 1]
-        edge_positions = inverse_order[start:stop]
-        for edge_position in edge_positions:
-            client = int(edge_position // k)
-            new_coverage = float(flat_similarities[edge_position])
-            old_coverage = covered[client]
-            if new_coverage <= old_coverage:
-                continue
-            row_similarities = similarities[client].astype(np.float64, copy=False)
-            decrements = np.maximum(row_similarities - old_coverage, 0.0)
-            decrements -= np.maximum(row_similarities - new_coverage, 0.0)
-            gains[neighbors[client]] -= decrements
-            covered[client] = new_coverage
-
+    state = _SparseFacilityLocationState(neighbors, similarities)
+    selected = _lazy_facility_location(state, budget)
     metadata = {
         "facility_objective": "sparse_knn_cosine_facility_location",
-        "facility_neighbors": int(k),
+        "facility_neighbors": int(neighbors.shape[1]),
         "facility_similarity": "(cosine + 1) / 2",
-        "facility_final_objective": float(covered.sum()),
-        "facility_mean_coverage": float(covered.mean()),
+        "facility_final_objective": state.objective,
+        "facility_mean_coverage": float(state.covered.mean()),
+        "facility_graph_device": str(torch_device),
+    }
+    return selected, metadata
+
+
+def _d_optimal_indices(
+    features,
+    budget,
+    *,
+    lam=1.0,
+    n_neighbors=128,
+    query_batch_size=512,
+    device=None,
+):
+    """Greedy D-optimal design on L2-normalized contextual embeddings.
+
+    Maximizes log det(I + lambda^-1 sum_{v in S} z_v z_v^T). The sparse FL
+    graph is built only to report the facility-location coverage of the
+    chosen set for comparison.
+    """
+    values = _validate_features(features, "contextual features")
+    if not 1 <= budget <= len(values):
+        raise ValueError(f"budget must lie in [1, {len(values)}]")
+    normalized = _normalize_rows(values)
+    torch_device = _resolve_device(device)
+    state = _DOptimalState(normalized, lam, torch_device)
+    selected = _greedy_d_optimal(state, budget)
+    neighbors, similarities = _build_sparse_cosine_graph(
+        normalized, n_neighbors, query_batch_size, torch_device
+    )
+    fl_value, fl_mean = _facility_value(neighbors, similarities, selected)
+    metadata = {
+        "d_optimal_objective": "logdet(I + sum z z^T / lambda), z = l2-normalized embedding",
+        "d_optimal_lambda": float(lam),
+        "d_optimal_final_logdet": float(state.objective),
+        "facility_neighbors": int(neighbors.shape[1]),
+        "facility_final_objective": fl_value,
+        "facility_mean_coverage": fl_mean,
+        "facility_graph_device": str(torch_device),
+    }
+    return selected, metadata
+
+
+def _hybrid_fl_d_optimal_indices(
+    features,
+    budget,
+    *,
+    alpha=0.5,
+    lam=1.0,
+    n_neighbors=128,
+    query_batch_size=512,
+    device=None,
+):
+    """Greedy on F = alpha F_FL / F_FL* + (1 - alpha) F_D / F_D*.
+
+    F_FL* and F_D* are the standalone greedy values at the same budget, so
+    both terms are on a comparable [0, ~1] scale. A nonnegative combination of
+    monotone submodular functions is monotone submodular, so the standard
+    (1 - 1/e) greedy guarantee applies.
+    """
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError("hybrid alpha must lie in [0, 1]")
+    values = _validate_features(features, "contextual features")
+    if not 1 <= budget <= len(values):
+        raise ValueError(f"budget must lie in [1, {len(values)}]")
+    normalized = _normalize_rows(values)
+    torch_device = _resolve_device(device)
+    neighbors, similarities = _build_sparse_cosine_graph(
+        normalized, n_neighbors, query_batch_size, torch_device
+    )
+
+    fl_reference = _SparseFacilityLocationState(neighbors, similarities)
+    fl_selected = _lazy_facility_location(fl_reference, budget)
+    d_reference = _DOptimalState(normalized, lam, torch_device)
+    d_selected = _greedy_d_optimal(d_reference, budget)
+    fl_scale = max(fl_reference.objective, 1e-12)
+    d_scale = max(d_reference.objective, 1e-12)
+
+    fl_state = _SparseFacilityLocationState(neighbors, similarities)
+    d_state = _DOptimalState(normalized, lam, torch_device)
+    selected = np.empty(budget, dtype=np.int64)
+    unavailable = np.zeros(len(values), dtype=bool)
+    for step in range(budget):
+        score = alpha * fl_state.gains / fl_scale + (1.0 - alpha) * d_state.gains() / d_scale
+        score[unavailable] = -np.inf
+        index = int(np.argmax(score))
+        selected[step] = index
+        unavailable[index] = True
+        fl_state.add(index)
+        d_state.add(index)
+
+    metadata = {
+        "hybrid_objective": "alpha * F_FL / F_FL_greedy + (1 - alpha) * F_D / F_D_greedy",
+        "hybrid_alpha": float(alpha),
+        "d_optimal_lambda": float(lam),
+        "facility_neighbors": int(neighbors.shape[1]),
+        "facility_final_objective": fl_state.objective,
+        "facility_mean_coverage": float(fl_state.covered.mean()),
+        "d_optimal_final_logdet": float(d_state.objective),
+        "reference_facility_greedy_objective": float(fl_reference.objective),
+        "reference_d_optimal_greedy_logdet": float(d_reference.objective),
+        "hybrid_normalized_objective": float(
+            alpha * fl_state.objective / fl_scale
+            + (1.0 - alpha) * d_state.objective / d_scale
+        ),
+        "overlap_with_facility_location": int(len(np.intersect1d(selected, fl_selected))),
+        "overlap_with_d_optimal": int(len(np.intersect1d(selected, d_selected))),
         "facility_graph_device": str(torch_device),
     }
     return selected, metadata

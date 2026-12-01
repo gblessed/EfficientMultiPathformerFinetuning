@@ -394,14 +394,16 @@ Table~\ref{tab:diagnostic_selection_results} shows that coverage is essential: c
 \paragraph{Does the large budget obscure differences?}
 This is a plausible contributor. Although the budget is only $5\%$ of the candidate pool, proportional allocation yields $1{,}108$, $1{,}123$, and $1{,}113$ selected links for the three transmitters. On the dense receiver grid, more than one thousand selections per transmitter already give random sampling broad spatial coverage, as visible in Figure~\ref{fig:diagnostic_selection_maps}. Spatial and environmental coverage can therefore be near the diminishing-returns regime, compressing their downstream differences. This does not fully explain the result: environmental Euclidean distance may also emphasize feature variance that is weakly related to power or interaction prediction, while receiver coordinates are a particularly strong prior in this scene. A budget learning curve is needed to distinguish these explanations. We will therefore compare contextual Facility Location against the same baselines at multiple matched budgets, with particular emphasis on smaller budgets where representation quality should matter most.
 
-\subsection{Contextual-Embedding Facility Location at a 1\% Budget}
+\subsection{Contextual-Embedding Selection at a 1\% Budget}
 \label{sec:contextual_fl_experiment}
 
-\paragraph{Contextual representation.}
-We next reduce the labeling budget to $b=669$ links ($1\%$ of the candidate pool). Under the target-codebook-available assumption stated in Section~\ref{sec:representation_validation}, we construct the complete standardized prompt for every candidate link and pass it through the frozen pretrained MultiPathFormer. For each user $u$, the representation is the $1024$-dimensional hidden state of a constant SOS path token conditioned on that prompt. We standardize these embeddings, fit PCA on a reproducible $10{,}000$-candidate sample, retain $95\%$ of the fit-sample variance, and transform all candidates to $362$ dimensions. Finally, every embedding is $\ell_2$-normalized. Thus, the selection representation matches the contextual representation that exhibited the strongest propagation alignment in Tables~\ref{tab:representation_lipschitz} and~\ref{tab:boundary_pairs}.
+We next reduce the labeling budget to $b=669$ links ($1\%$ of the candidate pool) and compare all three formulations of Section~3 on the same contextual representation. The budget is allocated proportionally across transmitters---$221$, $225$, and $223$ links---and every contextual objective is optimized separately within each transmitter pool.
 
-\paragraph{Sparse Facility Location algorithm.}
-A dense $66{,}875\times66{,}875$ similarity matrix is unnecessary and memory intensive. We instead allocate the total budget proportionally across transmitters---$221$, $225$, and $223$ links---and solve a separate Facility Location problem within each transmitter pool. For each client user $u$, GPU-batched matrix multiplication finds its $k=128$ nearest candidate facilities in cosine similarity. On these directed neighbor edges we define
+\paragraph{Contextual representation.}
+Under the target-codebook-available assumption stated in Section~\ref{sec:representation_validation}, we construct the complete standardized prompt for every candidate link and pass it through the frozen pretrained MultiPathFormer. For each user $u$, the representation is the $1024$-dimensional hidden state of a constant SOS path token conditioned on that prompt. We standardize these embeddings, fit PCA on a reproducible $10{,}000$-candidate sample, retain $95\%$ of the fit-sample variance, and transform all candidates to $d=362$ dimensions. Finally, every embedding is $\ell_2$-normalized, $\|z_u\|_2=1$. Thus, the selection representation matches the contextual representation that exhibited the strongest propagation alignment in Tables~\ref{tab:representation_lipschitz} and~\ref{tab:boundary_pairs}. The reduced embeddings are computed once and cached, so that every contextual selector below operates on bit-identical vectors.
+
+\paragraph{Sparse Facility Location.}
+A dense $66{,}875\times66{,}875$ similarity matrix is unnecessary and memory intensive. For each client user $u$, GPU-batched matrix multiplication finds its $k=128$ nearest candidate facilities in cosine similarity. On these directed neighbor edges we define
 \begin{equation}
     s_{uv} = \frac{1 + z_u^\top z_v}{2} \in [0,1],
     \qquad v \in \mathcal{N}_{128}(u),
@@ -412,33 +414,103 @@ and set $s_{uv}=0$ outside the sparse graph. The implemented objective is theref
     = \sum_{u\in\mathcal{U}} \max_{v\in S\cap\mathcal{N}_{128}(u)} s_{uv},
     \label{eq:sparse_contextual_fl}
 \end{equation}
-with an empty maximum equal to zero. This remains a nonnegative monotone submodular Facility Location objective. We maximize it with cardinality-constrained greedy selection, using a max-heap for lazy marginal-gain evaluation and an inverted facility-to-client adjacency list so that accepting a facility updates only affected clients and their neighbors. The selected sets attain mean sparse-graph coverage of $0.931$, $0.941$, and $0.934$ in the three transmitter pools, respectively.
+with an empty maximum equal to zero. This remains a nonnegative monotone submodular Facility Location objective. We maximize it with cardinality-constrained lazy greedy selection, using a max-heap of cached marginal gains and an inverted facility-to-client adjacency list so that accepting a facility updates only affected clients and their neighbors. The selected sets attain mean sparse-graph coverage of $0.931$, $0.941$, and $0.934$ in the three transmitter pools, respectively.
+
+\paragraph{Contextual $k$-center.}
+We run Farthest-First Traversal (Section~4.2) directly on the normalized embeddings. For unit vectors $\|z_u-z_v\|_2^2 = 2(1-z_u^\top z_v)$, so Euclidean farthest-first is equivalent to farthest-first in cosine distance and inherits the $2$-approximation of Theorem~\ref{thm:kcenter}. The first center in each transmitter pool is drawn from a seed-derived random generator.
+
+\paragraph{Contextual D-optimal design.}
+We maximize $F_{\mathrm{D}}(S)$ in~\eqref{eq:dopt_obj} with $\phi_u=z_u$ by exact (non-lazy) greedy selection. Rather than storing $M(S)^{-1}$-weighted features for every candidate, we maintain only the $d\times d$ inverse $M(S)^{-1}$ and the per-candidate leverage $\ell_u(S)\triangleq z_u^\top M(S)^{-1} z_u$, initialized to $\ell_u(\emptyset)=\|z_u\|_2^2=1$. By~\eqref{eq:dopt_gain}, the marginal gain is $\log(1+\ell_u(S)/\lambda)$. After selecting $e$, the Sherman--Morrison update of Section~4.1 gives, with $w=M(S)^{-1}z_e$,
+\begin{equation}
+    \ell_u(S\cup\{e\}) = \ell_u(S) - \frac{(z_u^\top w)^2}{\lambda+\ell_e(S)},
+    \qquad
+    M(S\cup\{e\})^{-1} = M(S)^{-1} - \frac{w w^\top}{\lambda+\ell_e(S)},
+    \label{eq:leverage_update}
+\end{equation}
+so every greedy step costs $O(Nd+d^2)$ and is executed as one GPU matrix--vector product in double precision. Because all embeddings have unit norm, the first step is an exact tie and the selection is driven entirely by the directions of $z_u$. We evaluate $\lambda\in\{0.1,1\}$; in our label-free diagnostics the selected sets are nearly insensitive to $\lambda\in[0.01,1]$.
+
+\paragraph{Facility Location/D-optimal hybrid.}
+The two submodular objectives operate on very different numerical scales (e.g., $F_{\mathrm{sparse}}\approx 2\times10^4$ versus $F_{\mathrm{D}}\approx 10^2$ per transmitter pool). We therefore normalize each by its own standalone greedy value at the same budget, $S_{\mathrm{FL}}^{g}$ and $S_{\mathrm{D}}^{g}$, and maximize
+\begin{equation}
+    F_{\mathrm{H}}(S) = \alpha\,\frac{F_{\mathrm{sparse}}(S)}{F_{\mathrm{sparse}}(S_{\mathrm{FL}}^{g})} + (1-\alpha)\,\frac{F_{\mathrm{D}}(S)}{F_{\mathrm{D}}(S_{\mathrm{D}}^{g})},
+    \qquad \alpha\in[0,1].
+    \label{eq:hybrid_obj}
+\end{equation}
+A nonnegative combination of monotone submodular functions is monotone submodular, so greedy maximization of~\eqref{eq:hybrid_obj} retains the $(1-1/e)$ guarantee of Corollary~\ref{cor:greedy} with respect to $F_{\mathrm{H}}$. Since every D-optimal gain changes after each selection, we use plain greedy and update both gain vectors incrementally. We evaluate $\alpha\in\{0.5,0.75\}$ with $\lambda=1$; $\alpha=1$ and $\alpha=0$ recover the two standalone objectives. A spatial-coverage constraint on top of~\eqref{eq:hybrid_obj} is left for future work.
 
 \paragraph{Matched head-only fine-tuning protocol.}
-To make the low-budget comparison fast and isolate adaptation of the output mapping, all five selectors use seed $0$ and the same $669$-link budget. We freeze the transformer backbone and fine-tune only the path, delay, power, interaction, path-count, and first-step residual prediction heads: $6{,}314{,}003$ of $208{,}479{,}251$ parameters ($3.03\%$). Training uses $100$ epochs and learning rate $2\times10^{-4}$, followed by the same autoregressive evaluation on all $16{,}607$ held-out links. After selection, the fine-tuning First-Path Codebook is rebuilt using only the selected labeled subset for every method.
+To make the low-budget comparison fast and isolate adaptation of the output mapping, all selectors use seed $0$ and the same $669$-link budget. We freeze the transformer backbone and fine-tune only the path, delay, power, interaction, path-count, and first-step residual prediction heads: $6{,}314{,}003$ of $208{,}479{,}251$ parameters ($3.03\%$). Training uses $100$ epochs and learning rate $2\times10^{-4}$, followed by the same autoregressive evaluation on all $16{,}607$ held-out links. After selection, the fine-tuning First-Path Codebook is rebuilt using only the selected labeled subset for every method.
+
+\paragraph{Label-free selection geometry.}
+Table~\ref{tab:contextual_geometry} characterizes each $1\%$ selection before any labels are used. For every candidate we measure the cosine distance $1-\max_{v\in S}z_u^\top z_v$ to its nearest selected link in the same transmitter pool, and analogously its Euclidean distance in receiver coordinates. All receivers in this scene lie at a height of $2$\,m, and $4.2\%$ of candidates lie inside a building footprint; we report the share of selected links in such strongly obstructed positions as a label-free proxy for rare propagation regimes.
 
 \begin{table}[t]
 \centering
-\caption{Held-out autoregressive performance at a $1\%$ labeling budget with head-only fine-tuning. All entries are from the matched seed-$0$ run. Lower is better except for interaction accuracy and F1. Best values are bold.}
-\label{tab:contextual_fl_1pct}
+\caption{Label-free geometry of the $1\%$ selections (seed $0$, $b=669$). ``Overlap'' counts links shared with contextual Facility Location. Embedding distances are cosine distances to the nearest selected link; spatial distances are in meters. The last column is the share of selected links inside a building footprint ($4.2\%$ of the candidate pool).}
+\label{tab:contextual_geometry}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{lrrrrrrr}
 \hline
-Selector & Delay MAE $\downarrow$ & Power MAE $\downarrow$ & AoA az. MAE $\downarrow$ & AoA el. MAE $\downarrow$ & AoD az. MAE $\downarrow$ & Interaction acc. $\uparrow$ & Interaction F1 $\uparrow$ \\
+Selector & Overlap & FL coverage $\uparrow$ & $F_{\mathrm{D}}$, $\lambda=1$ $\uparrow$ & Mean emb.\ dist.\ $\downarrow$ & P99 emb.\ dist.\ $\downarrow$ & P99 spatial dist.\ $\downarrow$ & In footprint \\
 \hline
-Compact spatial cluster & 0.1792 & 12.487 & 65.32 & 11.22 & 68.24 & 0.8399 & 0.7837 \\
-Uniform random & 0.0948 & 5.382 & 48.35 & 7.34 & 50.69 & 0.9183 & 0.8700 \\
-Spatial coverage & 0.0965 & 5.456 & \textbf{46.78} & 7.25 & 50.18 & 0.9188 & 0.8711 \\
-Environmental RAG coverage & 0.0977 & 5.652 & 48.13 & 7.38 & \textbf{49.68} & 0.9151 & 0.8662 \\
-Contextual Facility Location & \textbf{0.0941} & \textbf{5.038} & 47.05 & \textbf{7.21} & 49.86 & \textbf{0.9200} & \textbf{0.8725} \\
+Uniform random & 6 & 0.691 & 245.9 & 0.176 & 0.535 & 16.4 & 4.9\% \\
+Spatial coverage & 6 & 0.780 & 261.3 & 0.155 & 0.455 & \textbf{9.1} & 6.1\% \\
+Environmental RAG coverage & 2 & 0.531 & 262.7 & 0.208 & 0.529 & 18.7 & 9.6\% \\
+\hline
+Contextual $k$-center & 1 & 0.549 & 288.6 & 0.188 & \textbf{0.343} & 18.9 & 11.2\% \\
+Contextual Facility Location & 669 & \textbf{0.935} & 248.0 & \textbf{0.128} & 0.385 & 13.0 & 4.5\% \\
+Contextual D-optimal ($\lambda=1$) & 1 & 0.512 & \textbf{300.6} & 0.200 & 0.402 & 19.1 & 10.6\% \\
+Hybrid ($\alpha=0.5$, $\lambda=1$) & 206 & 0.913 & 277.4 & 0.138 & 0.351 & 11.7 & 7.3\% \\
+Hybrid ($\alpha=0.75$, $\lambda=1$) & 314 & 0.928 & 267.4 & 0.133 & 0.356 & 11.4 & 5.7\% \\
 \hline
 \end{tabular}%
 }
 \end{table}
 
-Table~\ref{tab:contextual_fl_1pct} provides the first downstream validation of the representation diagnostics. Contextual Facility Location obtains the best delay MAE, power MAE, elevation MAE, interaction accuracy, and interaction F1. Relative to uniform random selection, it reduces delay MAE by $0.8\%$ and power MAE by $6.4\%$, while increasing interaction F1 from $0.8700$ to $0.8725$. Spatial coverage remains slightly better for AoA azimuth, and Environmental RAG coverage is slightly better for AoD azimuth, so contextual selection does not dominate every target. Nevertheless, its strongest improvement occurs in power---a quantity whose abrupt blockage-dependent variation is poorly represented by spatial distance alone---which is consistent with the smoother contextual geometry measured in Section~\ref{sec:representation_validation}.
+The three contextual objectives produce almost disjoint selections: contextual $k$-center and D-optimal share at most one of $669$ links with Facility Location. Their behavior matches the conceptual distinction in Section~3. Facility Location selects representatives of dense propagation regimes and attains the best average embedding coverage, with an in-footprint share ($4.5\%$) matching the candidate pool. D-optimal design and $k$-center instead seek complementary or extreme directions: they attain the largest log-determinant and the smallest worst-case covering radius, respectively, but their average coverage falls below uniform random sampling and they oversample obstructed in-footprint links by a factor of about $2.5$. The hybrid interpolates smoothly: at $\alpha=0.75$ it retains $99\%$ of Facility Location's coverage while recovering roughly $37\%$ of the log-determinant gap to D-optimal, and both hybrids have a smaller $99$th-percentile embedding and spatial covering distance than Facility Location alone. Figure~\ref{fig:contextual_selection_maps} visualizes these differences for one transmitter.
 
-This pilot result should be interpreted with two limitations. First, it is a single-seed comparison and therefore does not yet establish variance or statistical significance. Second, selection is conditional on an available target First-Path Codebook; in this implementation that assumption is instantiated using the full candidate pool's first-path targets to construct selection prompts. Consequently, Table~\ref{tab:contextual_fl_1pct} is an oracle-codebook evaluation of the contextual selection rule, not yet a strictly label-free end-to-end result. Multi-seed experiments and a label-free or neutral-codebook ablation are required before making a definitive deployment claim.
+\begin{figure}[ht]
+    \centering
+    \includegraphics[width=\textwidth]{figures/selection_maps_city_15_indianapolis_3p5_tx1_seed0_contextual_1pct.pdf}
+    \caption{Contextual selections at the $1\%$ budget for transmitter 1 and seed 0 ($221$ links each). Contextual $k$-center and D-optimal design place many selections inside building footprints and near the scene boundary, whereas Facility Location spreads selections through the dense open-street regime. The hybrid with $\alpha=0.75$ combines the two patterns.}
+    \label{fig:contextual_selection_maps}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Held-out autoregressive performance at a $1\%$ labeling budget with head-only fine-tuning. All entries are from matched seed-$0$ runs. Lower is better except for interaction accuracy and F1. Best values among the $1\%$ selectors are bold.}
+\label{tab:contextual_fl_1pct}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrrr}
+\hline
+Selector & Delay MAE $\downarrow$ & Power MAE $\downarrow$ & AoA az. $\downarrow$ & AoA el. $\downarrow$ & AoD az. $\downarrow$ & AoD el. $\downarrow$ & Int.\ acc. $\uparrow$ & Int.\ F1 $\uparrow$ \\
+\hline
+Compact spatial cluster & 0.1792 & 12.487 & 65.32 & 11.22 & 68.24 & 11.42 & 0.8399 & 0.7837 \\
+Uniform random & 0.0948 & 5.382 & 48.35 & 7.34 & 50.69 & 9.23 & 0.9183 & 0.8700 \\
+Spatial coverage & 0.0965 & 5.456 & \textbf{46.78} & 7.25 & 50.18 & 9.07 & 0.9188 & 0.8711 \\
+Environmental RAG coverage & 0.0977 & 5.652 & 48.13 & 7.38 & 49.68 & 9.13 & 0.9151 & 0.8662 \\
+\hline
+Contextual $k$-center & 0.1034 & 6.188 & 49.73 & 7.39 & 48.60 & 8.95 & 0.9146 & 0.8670 \\
+Contextual Facility Location & \textbf{0.0941} & \textbf{5.038} & 47.05 & \textbf{7.21} & 49.86 & 9.11 & 0.9200 & 0.8725 \\
+Contextual D-optimal ($\lambda=0.1$) & 0.1040 & 6.319 & 48.97 & 7.34 & 48.15 & 8.92 & 0.9155 & 0.8687 \\
+Contextual D-optimal ($\lambda=1$) & 0.1028 & 6.141 & 49.48 & 7.42 & \textbf{48.14} & \textbf{8.83} & 0.9143 & 0.8675 \\
+Hybrid ($\alpha=0.5$, $\lambda=1$) & 0.0968 & 5.272 & 47.66 & 7.22 & 48.90 & 8.94 & 0.9191 & 0.8721 \\
+Hybrid ($\alpha=0.75$, $\lambda=1$) & 0.0953 & 5.157 & 47.52 & 7.24 & 49.61 & 9.02 & \textbf{0.9201} & \textbf{0.8733} \\
+%UPPERBOUND
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Downstream results.}
+Table~\ref{tab:contextual_fl_1pct} shows that contextual Facility Location remains the strongest single selector at this budget. It obtains the best delay MAE, power MAE, and AoA elevation MAE; relative to uniform random selection, it reduces delay MAE by $0.8\%$ and power MAE by $6.4\%$. Its strongest improvement occurs in power---a quantity whose abrupt blockage-dependent variation is poorly represented by spatial distance alone---which is consistent with the smoother contextual geometry measured in Section~\ref{sec:representation_validation}.
+
+Contextual D-optimal design does not outperform Facility Location overall. Both D-optimal variants and contextual $k$-center are worse than uniform random sampling on delay ($+8$--$10\%$) and power ($+14$--$17\%$). They are, however, the best selectors for departure angles: D-optimal with $\lambda=1$ attains the lowest AoD azimuth ($48.14^\circ$ versus $49.86^\circ$ for Facility Location and $50.69^\circ$ for random) and AoD elevation MAE. This is the complementary behavior anticipated in Section~3: objectives that span rare directions in embedding space spend a disproportionate share of the budget on obstructed, in-footprint links (Table~\ref{tab:contextual_geometry}), which helps the geometry-dominated departure-angle heads but under-represents the dense open-street regime that dominates average delay and power error. The near-identical results for $\lambda=0.1$ and $\lambda=1$ confirm that the selection is driven by the directional structure of the normalized embeddings rather than by the regularizer.
+
+The hybrid objective~\eqref{eq:hybrid_obj} trades between these behaviors. With $\alpha=0.75$, it attains the best interaction accuracy and F1 of all $1\%$ selectors and improves AoD azimuth over Facility Location, while keeping delay and power within $1.3\%$ and $2.4\%$ of Facility Location and better than random, spatial, and environmental selection on power. With $\alpha=0.5$, it moves further toward D-optimal: AoD azimuth improves to $48.90^\circ$ at the cost of a larger power error ($5.27$\,dB). No hybrid weight improves on Facility Location for delay or power, so the current evidence supports Facility Location as the default contextual selector and the hybrid as a tunable alternative when angular or interaction targets are prioritized. The small hybrid--Facility Location differences on interaction metrics ($\le 0.001$) should be regarded as within run-to-run variation until replicated.
+
+\paragraph{Limitations.}
+These results should be interpreted with three limitations. First, they are single-seed comparisons; moreover, the contextual selectors are deterministic given the embeddings, and the fine-tuning runs are not yet seeded, so the reported differences mix selection effects with training variance and do not establish statistical significance. Second, the hybrid weights $\alpha$ were evaluated directly on the held-out set; all evaluated weights are reported, and a principled choice of $\alpha$ requires a separate validation split. Third, selection is conditional on an available target First-Path Codebook; in this implementation that assumption is instantiated using the full candidate pool's first-path targets to construct selection prompts. Consequently, Table~\ref{tab:contextual_fl_1pct} is an oracle-codebook evaluation of the contextual selection rules, not yet a strictly label-free end-to-end result. Seeded multi-seed experiments and a label-free or neutral-codebook ablation are required before making a definitive deployment claim.
 
 \begin{thebibliography}{16}
 

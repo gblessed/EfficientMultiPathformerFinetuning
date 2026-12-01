@@ -1,0 +1,13 @@
+{
+  "pool": 0.04228785046728972,
+  "clustered": 0.0,
+  "contextual_d_optimal_lam0.1": 0.09566517189835576,
+  "contextual_d_optimal_lam1": 0.10612855007473841,
+  "contextual_facility_location": 0.04484304932735426,
+  "contextual_hybrid_a0.5_lam1": 0.07324364723467862,
+  "contextual_hybrid_a0.75_lam1": 0.05680119581464873,
+  "contextual_k_center": 0.11210762331838565,
+  "environmental_coverage": 0.09566517189835576,
+  "random": 0.04932735426008968,
+  "spatial_coverage": 0.061285500747384154
+}

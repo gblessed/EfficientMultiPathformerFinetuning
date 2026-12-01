@@ -51,6 +51,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 11, 39])
+    parser.add_argument("--dopt-lambda", type=float, default=1.0)
+    parser.add_argument("--hybrid-alpha", type=float, default=0.5)
     parser.add_argument(
         "--strategies", nargs="+", default=list(DEFAULT_STRATEGIES)
     )
@@ -135,6 +137,10 @@ def build_command(
         command.extend(["--budget-fraction", str(args.budget_fraction)])
     if args.learning_rate is not None:
         command.extend(["--learning-rate", str(args.learning_rate)])
+    if strategy in ("contextual_d_optimal", "contextual_hybrid"):
+        command.extend(["--dopt-lambda", str(args.dopt_lambda)])
+    if strategy == "contextual_hybrid":
+        command.extend(["--hybrid-alpha", str(args.hybrid_alpha)])
     if args.smoke:
         command.extend(["--max-train-batches", "1", "--max-eval-batches", "1"])
     return command
@@ -163,8 +169,13 @@ def run_seed(
         parallelism = 1 if args.sequential else len(args.strategies)
         while pending and len(running) < parallelism:
             strategy = pending.pop(0)
+            variant = ""
+            if strategy == "contextual_d_optimal":
+                variant = f"_lam{args.dopt_lambda:g}"
+            elif strategy == "contextual_hybrid":
+                variant = f"_a{args.hybrid_alpha:g}_lam{args.dopt_lambda:g}"
             run_tag = (
-                f"{args.scenario}_{strategy}_{budget_tag}_"
+                f"{args.scenario}_{strategy}{variant}_{budget_tag}_"
                 f"{args.finetune_scope}_seed{seed}{suffix}"
             )
             csv_path = csv_dir / f"{run_tag}.csv"

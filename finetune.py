@@ -1,5 +1,6 @@
 import argparse
 import itertools
+import json
 import os
 import warnings
 from pathlib import Path
@@ -28,6 +29,7 @@ from contextual_embedding_selection import (
     reduce_contextual_embeddings,
 )
 from selection_strategies import (
+    CONTEXTUAL_STRATEGIES,
     IndexedSequenceDataset,
     SELECTION_STRATEGIES,
     build_environment_feature_matrix,
@@ -181,6 +183,24 @@ def parse_args():
         default=512,
         help="Query batch size used to construct the sparse similarity graph.",
     )
+    parser.add_argument(
+        "--dopt-lambda",
+        type=float,
+        default=1.0,
+        help="Ridge lambda in the D-optimal objective log det(I + sum z z^T / lambda).",
+    )
+    parser.add_argument(
+        "--hybrid-alpha",
+        type=float,
+        default=0.5,
+        help="Weight on normalized facility location in the FL/D-optimal hybrid.",
+    )
+    parser.add_argument(
+        "--contextual-cache-dir",
+        type=str,
+        default=str(ROOT_DIR / "outputs" / "embedding_cache"),
+        help="Directory for cached reduced contextual embeddings; use '' to disable.",
+    )
     parser.add_argument("--use-material-features", action="store_true")
     parser.add_argument("--no-material-features", dest="use_material_features", action="store_false")
     parser.set_defaults(use_material_features=True)
@@ -217,6 +237,92 @@ def configure_finetune_scope(model, scope):
         "trainable_parameters": int(trainable),
         "trainable_fraction": float(trainable / total),
     }
+
+
+def contextual_variant_tag(args):
+    """Distinguish D-optimal and hybrid hyperparameters in file names."""
+    if args.selection_strategy == "contextual_d_optimal":
+        return f"_lam{args.dopt_lambda:g}"
+    if args.selection_strategy == "contextual_hybrid":
+        return f"_a{args.hybrid_alpha:g}_lam{args.dopt_lambda:g}"
+    return ""
+
+
+def load_or_build_contextual_features(scenario, base_train, base_val, scene_bank, args, config):
+    """Return reduced, L2-normalized SOS embeddings for every candidate.
+
+    The reduction depends only on the scenario, prompt settings, checkpoint,
+    PCA settings, and seed, so results are cached and shared across the
+    contextual selectors.
+    """
+    cache_path = None
+    if args.contextual_cache_dir:
+        cache_name = (
+            f"{scenario}_{Path(args.pretrained_checkpoint).stem}"
+            f"_k{args.n_clusters}_nk{args.nearest_k}_ck{args.corridor_k}"
+            f"_cb{args.corridor_bins}_mat{int(args.use_material_features)}"
+            f"_pca{args.embedding_pca_variance:g}_fit{args.embedding_pca_fit_sample_size}"
+            f"_seed{args.selection_seed}.npz"
+        )
+        cache_path = Path(args.contextual_cache_dir) / cache_name
+        if cache_path.exists():
+            cached = np.load(cache_path, allow_pickle=False)
+            features = cached["features"]
+            if len(features) == len(base_train):
+                metadata = json.loads(str(cached["metadata"]))
+                metadata["embedding_cache"] = str(cache_path)
+                print(f"Contextual selection: loaded cached embeddings {cache_path}", flush=True)
+                return features, metadata
+            print("Contextual selection: cache size mismatch; rebuilding.", flush=True)
+
+    # The selection experiment assumes a target codebook is available.
+    # We instantiate that assumption using all candidate first-path
+    # targets, only for constructing the contextual selection prompts.
+    # Training still rebuilds its codebook from the selected subset.
+    print(
+        "Contextual selection: constructing the assumed available "
+        "candidate-pool codebook and standardized prompts...",
+        flush=True,
+    )
+    contextual_prompts, _, _, _ = build_first_step_assignments_with_corridor(
+        base_train,
+        base_val,
+        scene_bank,
+        n_clusters=min(args.n_clusters, len(base_train)),
+        nearest_k=args.nearest_k,
+        corridor_k=args.corridor_k,
+        corridor_bins=args.corridor_bins,
+    )
+    print(
+        f"Contextual selection: extracting {len(contextual_prompts):,} "
+        "pretrained SOS embeddings...",
+        flush=True,
+    )
+    raw_contextual_features = extract_contextual_sos_embeddings(
+        contextual_prompts,
+        args.pretrained_checkpoint,
+        hidden_dim=config["hidden_dim"],
+        n_layers=config["n_layers"],
+        n_heads=config["n_heads"],
+        batch_size=args.embedding_batch_size,
+        device=device,
+    )
+    del contextual_prompts
+    features, metadata = reduce_contextual_embeddings(
+        raw_contextual_features,
+        pca_variance=args.embedding_pca_variance,
+        pca_fit_sample_size=args.embedding_pca_fit_sample_size,
+        seed=args.selection_seed,
+    )
+    del raw_contextual_features
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_name(cache_path.stem + f".tmp{os.getpid()}.npz")
+        np.savez(tmp_path, features=features, metadata=json.dumps(metadata))
+        os.replace(tmp_path, cache_path)
+        metadata = {**metadata, "embedding_cache": str(cache_path)}
+        print(f"Contextual selection: cached embeddings -> {cache_path}", flush=True)
+    return features, metadata
 
 
 def build_single_scenario_datasets(scenario, args, config):
@@ -263,47 +369,10 @@ def build_single_scenario_datasets(scenario, args, config):
                 corridor_k=args.corridor_k,
                 corridor_bins=args.corridor_bins,
             )
-        elif args.selection_strategy == "contextual_facility_location":
-            # The selection experiment assumes a target codebook is available.
-            # We instantiate that assumption using all candidate first-path
-            # targets, only for constructing the contextual selection prompts.
-            # Training below still rebuilds its codebook from the selected 1%.
-            print(
-                "Contextual selection: constructing the assumed available "
-                "candidate-pool codebook and standardized prompts...",
-                flush=True,
+        elif args.selection_strategy in CONTEXTUAL_STRATEGIES:
+            contextual_features, embedding_metadata = load_or_build_contextual_features(
+                scenario, base_train, base_val, scene_bank, args, config
             )
-            contextual_prompts, _, _, _ = build_first_step_assignments_with_corridor(
-                base_train,
-                base_val,
-                scene_bank,
-                n_clusters=min(args.n_clusters, len(base_train)),
-                nearest_k=args.nearest_k,
-                corridor_k=args.corridor_k,
-                corridor_bins=args.corridor_bins,
-            )
-            print(
-                f"Contextual selection: extracting {len(contextual_prompts):,} "
-                "pretrained SOS embeddings...",
-                flush=True,
-            )
-            raw_contextual_features = extract_contextual_sos_embeddings(
-                contextual_prompts,
-                args.pretrained_checkpoint,
-                hidden_dim=config["hidden_dim"],
-                n_layers=config["n_layers"],
-                n_heads=config["n_heads"],
-                batch_size=args.embedding_batch_size,
-                device=device,
-            )
-            del contextual_prompts
-            contextual_features, embedding_metadata = reduce_contextual_embeddings(
-                raw_contextual_features,
-                pca_variance=args.embedding_pca_variance,
-                pca_fit_sample_size=args.embedding_pca_fit_sample_size,
-                seed=args.selection_seed,
-            )
-            del raw_contextual_features
             selection_metadata.update(embedding_metadata)
             selection_metadata.update(
                 {
@@ -316,8 +385,8 @@ def build_single_scenario_datasets(scenario, args, config):
                 }
             )
             print(
-                "Contextual selection: maximizing sparse facility-location "
-                "coverage per transmitter...",
+                f"Contextual selection: running {args.selection_strategy} "
+                "per transmitter...",
                 flush=True,
             )
         selected_indices, strategy_metadata = select_user_indices(
@@ -332,6 +401,8 @@ def build_single_scenario_datasets(scenario, args, config):
             facility_neighbors=args.facility_neighbors,
             facility_query_batch_size=args.facility_query_batch_size,
             facility_device=device,
+            dopt_lambda=args.dopt_lambda,
+            hybrid_alpha=args.hybrid_alpha,
         )
         selection_metadata.update(strategy_metadata)
         selection_metadata.update(
@@ -343,7 +414,8 @@ def build_single_scenario_datasets(scenario, args, config):
             }
         )
         manifest_name = (
-            f"{scenario}_{args.selection_strategy}_b{budget}_seed{args.selection_seed}.json"
+            f"{scenario}_{args.selection_strategy}{contextual_variant_tag(args)}"
+            f"_b{budget}_seed{args.selection_seed}.json"
         )
         selection_manifest = save_selection_manifest(
             Path(args.selection_manifest_dir) / manifest_name,
@@ -384,6 +456,8 @@ def build_single_scenario_datasets(scenario, args, config):
         "selected_count": len(base_train),
         "evaluation_count": evaluation_count,
         "selection_manifest": str(selection_manifest) if selection_manifest is not None else None,
+        "dopt_lambda": args.dopt_lambda if args.selection_strategy in ("contextual_d_optimal", "contextual_hybrid") else None,
+        "hybrid_alpha": args.hybrid_alpha if args.selection_strategy == "contextual_hybrid" else None,
     }
     return base_train, train_data, val_data, train_loader, val_loader, prompt_dim, selection_info
 
@@ -400,7 +474,9 @@ def run_scenario(args):
         budget_tag = f"n{args.budget_count}"
     else:
         budget_tag = f"p{args.budget_fraction:g}".replace(".", "p")
-    selection_tag = f"{args.selection_strategy}_{budget_tag}_seed{args.selection_seed}"
+    selection_tag = (
+        f"{args.selection_strategy}{contextual_variant_tag(args)}_{budget_tag}_seed{args.selection_seed}"
+    )
     experiment_suffix = args.experiment_name or f"{scenario}_{selection_tag}"
     config = {
         "BATCH_SIZE": args.batch_size,

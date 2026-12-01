@@ -29,6 +29,11 @@ TITLES = {
     "random": "Uniform Random",
     "spatial_coverage": "Spatial Coverage (k-Center)",
     "environmental_coverage": "Environmental Coverage (RAG k-Center)",
+    "contextual_k_center": "Contextual k-Center",
+    "contextual_facility_location": "Contextual Facility Location",
+    "contextual_d_optimal_lam1": "Contextual D-Optimal ($\\lambda=1$)",
+    "contextual_hybrid_a0.75_lam1": "FL/D Hybrid ($\\alpha=0.75$)",
+    "contextual_hybrid_a0.5_lam1": "FL/D Hybrid ($\\alpha=0.5$)",
 }
 
 COLORS = {
@@ -36,6 +41,11 @@ COLORS = {
     "random": "#4b5563",
     "spatial_coverage": "#1f77b4",
     "environmental_coverage": "#2ca02c",
+    "contextual_k_center": "#8c564b",
+    "contextual_facility_location": "#9467bd",
+    "contextual_d_optimal_lam1": "#e377c2",
+    "contextual_hybrid_a0.75_lam1": "#ff7f0e",
+    "contextual_hybrid_a0.5_lam1": "#17becf",
 }
 
 
@@ -82,6 +92,11 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--tx-idx", type=int, default=0)
     parser.add_argument("--max-pts", type=int, default=800, help="Subsample cap per panel (0 = show all)")
+    parser.add_argument("--panels", nargs="+", default=STRATEGIES,
+                        help="Manifest keys (strategy plus variant tag) to plot, one per panel.")
+    parser.add_argument("--budget", type=int, default=None,
+                        help="Exact manifest budget to plot; defaults to the last matching manifest.")
+    parser.add_argument("--out-suffix", type=str, default="")
     args = parser.parse_args()
 
     dm.config.set("scenarios_folder", str(Path(args.data_dir).resolve()))
@@ -111,10 +126,11 @@ def main():
     polys = extract_exact_building_polygons(dataset["scene"], xmin, xmax, ymin, ymax)
     print(f"TX #{args.tx_idx + 1} at {target_tx.tolist()} | {tx_mask.sum()} candidate RX | {len(polys)} exact building faces")
 
-    fig, axes = plt.subplots(1, 4, figsize=(16, 4.3), sharex=True, sharey=True)
+    fig, axes = plt.subplots(1, len(args.panels), figsize=(4 * len(args.panels), 4.3), sharex=True, sharey=True)
+    axes = np.atleast_1d(axes)
     rng = np.random.default_rng(0)
 
-    for ax, strategy in zip(axes, STRATEGIES):
+    for ax, strategy in zip(axes, args.panels):
         # 1. Background candidate grid (exact white cutouts show real building walls)
         ax.scatter(rx_tx[:, 0], rx_tx[:, 1], s=0.45, color="#e5e7eb", alpha=0.75, rasterized=True, zorder=1)
 
@@ -124,7 +140,8 @@ def main():
             ax.add_collection(pc)
 
         # 3. Selected users for this TX
-        manifests = sorted(Path(args.manifest_dir).glob(f"{args.scenario}_{strategy}_b*_seed{args.seed}.json"))
+        budget_glob = f"b{args.budget}" if args.budget is not None else "b*"
+        manifests = sorted(Path(args.manifest_dir).glob(f"{args.scenario}_{strategy}_{budget_glob}_seed{args.seed}.json"))
         if manifests:
             data = json.loads(manifests[-1].read_text())
             idx = np.asarray(data["selected_candidate_indices"], dtype=np.int64)
@@ -136,15 +153,15 @@ def main():
                 rx_xy_all[plot_idx, 0],
                 rx_xy_all[plot_idx, 1],
                 s=4.0,
-                color=COLORS[strategy],
+                color=COLORS.get(strategy, "#111827"),
                 alpha=0.85,
                 edgecolors="none",
                 rasterized=True,
                 zorder=3,
             )
-            ax.set_title(f"{TITLES[strategy]}\n({len(idx_tx)} sel. for TX {args.tx_idx + 1})", fontsize=9.5)
+            ax.set_title(f"{TITLES.get(strategy, strategy)}\n({len(idx_tx)} sel. for TX {args.tx_idx + 1})", fontsize=9.5)
         else:
-            ax.set_title(f"{TITLES[strategy]}\n(manifest not found)", fontsize=9.5)
+            ax.set_title(f"{TITLES.get(strategy, strategy)}\n(manifest not found)", fontsize=9.5)
 
         # 4. Active TX star
         ax.scatter([target_tx[0]], [target_tx[1]], s=110, marker="*", color="#f59e0b", edgecolor="black", linewidth=0.7, zorder=4)
@@ -157,7 +174,7 @@ def main():
     plt.suptitle(f"Selected Users on {args.scenario} (TX {args.tx_idx + 1}, seed={args.seed})", fontsize=12, y=1.02)
     plt.tight_layout()
 
-    out_base = Path(args.out_dir) / f"selection_maps_{args.scenario}_tx{args.tx_idx + 1}_seed{args.seed}"
+    out_base = Path(args.out_dir) / f"selection_maps_{args.scenario}_tx{args.tx_idx + 1}_seed{args.seed}{args.out_suffix}"
     out_base.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(f"{out_base}.pdf", bbox_inches="tight")
     plt.savefig(f"{out_base}.png", dpi=220, bbox_inches="tight")
