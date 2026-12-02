@@ -478,7 +478,7 @@ The three contextual objectives produce almost disjoint selections: contextual $
 
 \begin{table}[t]
 \centering
-\caption{Held-out autoregressive performance at a $1\%$ labeling budget with head-only fine-tuning. All entries are from matched seed-$0$ runs. Lower is better except for interaction accuracy and F1. Best values among the $1\%$ selectors are bold.}
+\caption{Held-out autoregressive performance at a $1\%$ labeling budget with head-only fine-tuning. All entries are from matched seed-$0$ runs. Lower is better except for interaction accuracy and F1. Best values among the $1\%$ selectors are bold. The italic final row is a head-only upper bound trained with the same protocol on the entire candidate pool ($100\times$ the labels).}
 \label{tab:contextual_fl_1pct}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{lrrrrrrrr}
@@ -496,7 +496,8 @@ Contextual D-optimal ($\lambda=0.1$) & 0.1040 & 6.319 & 48.97 & 7.34 & 48.15 & 8
 Contextual D-optimal ($\lambda=1$) & 0.1028 & 6.141 & 49.48 & 7.42 & \textbf{48.14} & \textbf{8.83} & 0.9143 & 0.8675 \\
 Hybrid ($\alpha=0.5$, $\lambda=1$) & 0.0968 & 5.272 & 47.66 & 7.22 & 48.90 & 8.94 & 0.9191 & 0.8721 \\
 Hybrid ($\alpha=0.75$, $\lambda=1$) & 0.0953 & 5.157 & 47.52 & 7.24 & 49.61 & 9.02 & \textbf{0.9201} & \textbf{0.8733} \\
-%UPPERBOUND
+\hline
+\textit{Upper bound: all $66{,}875$ candidates} & \textit{0.0853} & \textit{3.993} & \textit{37.89} & \textit{6.19} & \textit{39.89} & \textit{7.90} & \textit{0.9304} & \textit{0.8901} \\
 \hline
 \end{tabular}%
 }
@@ -508,6 +509,9 @@ Table~\ref{tab:contextual_fl_1pct} shows that contextual Facility Location remai
 Contextual D-optimal design does not outperform Facility Location overall. Both D-optimal variants and contextual $k$-center are worse than uniform random sampling on delay ($+8$--$10\%$) and power ($+14$--$17\%$). They are, however, the best selectors for departure angles: D-optimal with $\lambda=1$ attains the lowest AoD azimuth ($48.14^\circ$ versus $49.86^\circ$ for Facility Location and $50.69^\circ$ for random) and AoD elevation MAE. This is the complementary behavior anticipated in Section~3: objectives that span rare directions in embedding space spend a disproportionate share of the budget on obstructed, in-footprint links (Table~\ref{tab:contextual_geometry}), which helps the geometry-dominated departure-angle heads but under-represents the dense open-street regime that dominates average delay and power error. The near-identical results for $\lambda=0.1$ and $\lambda=1$ confirm that the selection is driven by the directional structure of the normalized embeddings rather than by the regularizer.
 
 The hybrid objective~\eqref{eq:hybrid_obj} trades between these behaviors. With $\alpha=0.75$, it attains the best interaction accuracy and F1 of all $1\%$ selectors and improves AoD azimuth over Facility Location, while keeping delay and power within $1.3\%$ and $2.4\%$ of Facility Location and better than random, spatial, and environmental selection on power. With $\alpha=0.5$, it moves further toward D-optimal: AoD azimuth improves to $48.90^\circ$ at the cost of a larger power error ($5.27$\,dB). No hybrid weight improves on Facility Location for delay or power, so the current evidence supports Facility Location as the default contextual selector and the hybrid as a tunable alternative when angular or interaction targets are prioritized. The small hybrid--Facility Location differences on interaction metrics ($\le 0.001$) should be regarded as within run-to-run variation until replicated.
+
+\paragraph{Gap to the full-data upper bound.}
+Training the same heads on all $66{,}875$ candidate links gives the last row of Table~\ref{tab:contextual_fl_1pct}. At $1\%$ of the labels, contextual Facility Location is only $10\%$ above this upper bound on delay MAE ($0.0941$ versus $0.0853$) and within $1.8$ percentage points on interaction F1, but remains $26\%$ worse on power ($5.04$ versus $3.99$\,dB) and $24$--$25\%$ worse on arrival and departure azimuth. Measured as the fraction of the random-to-upper-bound gap that a selector closes, Facility Location closes $25\%$ of the power gap but only $7\%$ of the delay gap, and the hybrid with $\alpha=0.75$ closes $16\%$ of the power gap. The selectors therefore differ by much less than the remaining gap to full supervision, especially for azimuth, which suggests that at this budget the head-only model is limited mainly by label count rather than by which links are labeled. The upper bound is also a single unseeded run.
 
 \paragraph{Limitations.}
 These results should be interpreted with three limitations. First, they are single-seed comparisons; moreover, the contextual selectors are deterministic given the embeddings, and the fine-tuning runs are not yet seeded, so the reported differences mix selection effects with training variance and do not establish statistical significance. Second, the hybrid weights $\alpha$ were evaluated directly on the held-out set; all evaluated weights are reported, and a principled choice of $\alpha$ requires a separate validation split. Third, selection is conditional on an available target First-Path Codebook; in this implementation that assumption is instantiated using the full candidate pool's first-path targets to construct selection prompts. Consequently, Table~\ref{tab:contextual_fl_1pct} is an oracle-codebook evaluation of the contextual selection rules, not yet a strictly label-free end-to-end result. Seeded multi-seed experiments and a label-free or neutral-codebook ablation are required before making a definitive deployment claim.
