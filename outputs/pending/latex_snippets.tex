@@ -13,3 +13,9 @@ Contextual D-Optimal (lambda=1) & $0.1020 \pm 0.0014$ & $6.136 \pm 0.119$ & $48.
 Hybrid (alpha=0.75, lambda=1) & $0.0950 \pm 0.0011$ & $5.107 \pm 0.159$ & $47.42 \pm 0.09$ & $7.24 \pm 0.05$ & $49.25 \pm 0.39$ & $9.00 \pm 0.03$ & $0.9196 \pm 0.0004$ & $0.8723 \pm 0.0007$ \\
 Contextual FL (neutral codebook) & $0.0936 \pm 0.0006$ & $5.148 \pm 0.041$ & $47.78 \pm 0.26$ & $7.20 \pm 0.02$ & $49.67 \pm 0.25$ & $9.02 \pm 0.02$ & $0.9191 \pm 0.0002$ & $0.8718 \pm 0.0004$ \\
 Contextual D-Optimal (Voronoi-weighted FT) & $0.1029 \pm 0.0018$ & $6.157 \pm 0.193$ & $47.65 \pm 0.64$ & $7.38 \pm 0.01$ & $48.19 \pm 0.21$ & $9.24 \pm 0.06$ & $0.9152 \pm 0.0007$ & $0.8672 \pm 0.0006$ \\
+
+% --- Certificates table rows ---
+D-Opt Greedy (full $N$) & 300.4 & 311.2 & 3.48\% & 0.4 \\
+D-Opt Frank--Wolfe + Round & 296.7 & 311.2 & 4.67\% & 105.6 \\
+FL Lazy Greedy (full $N$, online UB) & 0.936 & 0.980 & 4.56\% & 4.1 \\
+FL Lazy Greedy ($N{=}1.5\mathrm{k}$ slice, LP) & 0.804 & 0.823 & 2.36\% & 214.3 \\
