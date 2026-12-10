@@ -19,3 +19,7 @@ __pycache__/
 
 # Cached contextual embeddings (regenerable, ~100 MB each)
 outputs/embedding_cache/
+
+# Pending-experiment bulk outputs (regenerable): head checkpoints and per-link error arrays
+outputs/pending/checkpoints/
+outputs/pending/per_sample/

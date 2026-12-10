@@ -690,6 +690,34 @@ def _hybrid_fl_d_optimal_indices(
     return selected, metadata
 
 
+def voronoi_cell_sizes(features, selected, transmitter_positions=None):
+    """Count candidates whose nearest selected user (cosine) is each selection.
+
+    Cells are formed within each transmitter's candidate pool, mirroring the
+    per-transmitter selection, so ``counts.sum() == len(features)``. The
+    returned counts are aligned with ``selected`` and are the Voronoi weights
+    of the first term of the covering bound (Proposition 1).
+    """
+    values = _normalize_rows(_validate_features(features, "voronoi features"))
+    selected = np.asarray(selected, dtype=np.int64)
+    counts = np.zeros(len(selected), dtype=np.int64)
+    if transmitter_positions is None:
+        groups = [(None, np.arange(len(values), dtype=np.int64))]
+    else:
+        groups = _group_by_transmitter(transmitter_positions)
+    for _, group_indices in groups:
+        positions = np.nonzero(np.isin(selected, group_indices))[0]
+        if len(positions) == 0:
+            raise ValueError("a transmitter pool has no selected users for Voronoi weighting")
+        centers = values[selected[positions]]
+        nearest = np.empty(len(group_indices), dtype=np.int64)
+        for start in range(0, len(group_indices), 8192):
+            block = values[group_indices[start : start + 8192]]
+            nearest[start : start + len(block)] = np.argmax(block @ centers.T, axis=1)
+        counts[positions] += np.bincount(nearest, minlength=len(positions))
+    return counts
+
+
 def build_environment_feature_matrix(
     sequence_dataset,
     scene_bank,

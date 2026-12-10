@@ -277,7 +277,12 @@ def generate_paths_first_step_residual_batch(model, prompts, first_step_baseline
     )
 
 
-def evaluate_model(model, val_loader, max_generate=25):
+def evaluate_model(model, val_loader, max_generate=25, per_sample=None):
+    """Autoregressive evaluation.
+
+    If ``per_sample`` is a dict, it is filled with per-link error arrays in
+    evaluation-loader order (used for tail and LoS/NLoS breakdowns).
+    """
     model.eval()
     delay_errors, power_errors, phase_errors = [], [], []
     az_errors, el_errors, path_length_rmses = [], [], []
@@ -295,21 +300,17 @@ def evaluate_model(model, val_loader, max_generate=25):
     
     with torch.no_grad():
         for prompts, paths, path_lengths, interactions, env, env_prop, path_padding_mask, first_step_baselines in tqdm(val_loader, desc="Evaluating", leave=True):
+            # Only prompts and baselines are needed on the GPU for generation.
+            # Per-link metrics below run on the CPU: identical float32 math,
+            # without one GPU synchronization per .item() call.
             prompts = prompts.cuda()
-            paths = paths.cuda()
-            path_lengths = path_lengths.cuda()
-            interactions = interactions.cuda()
             first_step_baselines = first_step_baselines.cuda()
-            start_cpu = time.process_time()
             generated, path_lengths_pred, inter_str_pred = generate_paths_first_step_residual_batch(
                 model,
                 prompts,
                 first_step_baselines,
                 max_steps=max_generate,
             )
-            print( ((time.process_time() -start_cpu)) *1000)
-
-            generated = generated.cuda()
             if path_lengths_pred.dim() > 1:
                 path_lengths_pred = path_lengths_pred.squeeze(-1)
 
@@ -383,6 +384,22 @@ def evaluate_model(model, val_loader, max_generate=25):
         avg_interaction_f1 = 0.0
         std_interaction_accuracy = 0.0
         std_interaction_f1 = 0.0
+
+    if per_sample is not None:
+        per_sample.update(
+            {
+                "delay_mae": np.asarray(delay_maes, dtype=np.float64),
+                "power_mae": np.asarray(power_maes, dtype=np.float64),
+                "phase_mae": np.asarray(phase_maes, dtype=np.float64),
+                "az_mae": np.asarray(az_maes, dtype=np.float64),
+                "el_mae": np.asarray(el_maes, dtype=np.float64),
+                "aod_az_mae": np.asarray(aod_az_maes, dtype=np.float64),
+                "aod_el_mae": np.asarray(aod_el_maes, dtype=np.float64),
+                "delay_rmse": np.asarray(delay_errors, dtype=np.float64),
+                "power_rmse": np.asarray(power_errors, dtype=np.float64),
+                "path_length_mae": np.asarray(path_length_maes, dtype=np.float64),
+            }
+        )
 
     avg_delay, std_delay = mean_std(delay_errors)
     avg_power, std_power = mean_std(power_errors)

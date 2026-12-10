@@ -2,6 +2,7 @@ import argparse
 import itertools
 import json
 import os
+import random
 import warnings
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import deepmimo as dm
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from dataset.dataloaders import PreTrainMySeqDataLoader
 from multiscenario_direct_training_first_step_residual import (
@@ -36,6 +37,7 @@ from selection_strategies import (
     resolve_budget,
     save_selection_manifest,
     select_user_indices,
+    voronoi_cell_sizes,
 )
 
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -201,6 +203,43 @@ def parse_args():
         default=str(ROOT_DIR / "outputs" / "embedding_cache"),
         help="Directory for cached reduced contextual embeddings; use '' to disable.",
     )
+    parser.add_argument(
+        "--selection-codebook",
+        choices=("oracle", "neutral"),
+        default="oracle",
+        help=(
+            "Codebook entries of the prompts used to extract contextual selection "
+            "embeddings. 'oracle' fits K-Means on all candidate first-path labels; "
+            "'neutral' is strictly label-free (codebook dims fixed at their "
+            "standardized mean, i.e. zero)."
+        ),
+    )
+    parser.add_argument(
+        "--voronoi-weighting",
+        action="store_true",
+        help=(
+            "Resample training links with probability proportional to their Voronoi "
+            "cell size in contextual-embedding space (per transmitter)."
+        ),
+    )
+    parser.add_argument(
+        "--train-seed",
+        type=int,
+        default=None,
+        help="Seed for torch/numpy/python RNGs during fine-tuning; defaults to --selection-seed.",
+    )
+    parser.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        default=None,
+        help="Epochs between checkpoint saves (default: 10 for heads, 1 for full). The final epoch is always saved.",
+    )
+    parser.add_argument(
+        "--per-sample-dir",
+        type=str,
+        default=str(ROOT_DIR / "outputs" / "per_sample"),
+        help="Directory for per-link evaluation errors (.npz); use '' to disable.",
+    )
     parser.add_argument("--use-material-features", action="store_true")
     parser.add_argument("--no-material-features", dest="use_material_features", action="store_false")
     parser.set_defaults(use_material_features=True)
@@ -240,12 +279,85 @@ def configure_finetune_scope(model, scope):
 
 
 def contextual_variant_tag(args):
-    """Distinguish D-optimal and hybrid hyperparameters in file names."""
+    """Distinguish D-optimal/hybrid hyperparameters and ablations in file names."""
+    tag = ""
     if args.selection_strategy == "contextual_d_optimal":
-        return f"_lam{args.dopt_lambda:g}"
-    if args.selection_strategy == "contextual_hybrid":
-        return f"_a{args.hybrid_alpha:g}_lam{args.dopt_lambda:g}"
-    return ""
+        tag = f"_lam{args.dopt_lambda:g}"
+    elif args.selection_strategy == "contextual_hybrid":
+        tag = f"_a{args.hybrid_alpha:g}_lam{args.dopt_lambda:g}"
+    if args.selection_strategy in CONTEXTUAL_STRATEGIES and args.selection_codebook != "oracle":
+        tag += f"_{args.selection_codebook}cb"
+    if args.voronoi_weighting:
+        tag += "_voronoi"
+    return tag
+
+
+def contextual_cache_name(
+    scenario,
+    checkpoint,
+    *,
+    n_clusters=25,
+    nearest_k=5,
+    corridor_k=5,
+    corridor_bins=8,
+    use_material_features=True,
+    pca_variance=0.95,
+    pca_fit_sample_size=10000,
+    seed=42,
+    selection_codebook="oracle",
+):
+    """File name of the cached reduced contextual embeddings."""
+    codebook_tag = "" if selection_codebook == "oracle" else f"_cb{selection_codebook}"
+    return (
+        f"{scenario}_{Path(checkpoint).stem}"
+        f"_k{n_clusters}_nk{nearest_k}_ck{corridor_k}"
+        f"_cb{corridor_bins}_mat{int(use_material_features)}"
+        f"_pca{pca_variance:g}_fit{pca_fit_sample_size}"
+        f"_seed{seed}{codebook_tag}.npz"
+    )
+
+
+def build_label_free_selection_prompts(
+    base_train,
+    scene_bank,
+    *,
+    nearest_k=5,
+    corridor_k=5,
+    corridor_bins=8,
+    radii=(25.0, 50.0, 100.0),
+):
+    """Standardized 136-D prompts that never touch multipath labels.
+
+    Layout matches ``build_first_step_assignments_with_corridor``:
+    [tx_pos (3), rx_pos (3), codebook center (2), codebook std (2), RAG]. The
+    four codebook entries are a constant, so after candidate-pool
+    standardization they equal zero: the neutral (pool-average) prior.
+    """
+    rows = []
+    for tx_pos, rx_pos in zip(
+        base_train.dataset_filtered["tx_pos"], base_train.dataset_filtered["rx_pos"]
+    ):
+        tx_pos = np.asarray(tx_pos, dtype=np.float32)
+        rx_pos = np.asarray(rx_pos, dtype=np.float32)
+        scene_features = scene_bank.build_feature_vector(
+            tx_pos=tx_pos,
+            rx_pos=rx_pos,
+            nearest_k=nearest_k,
+            corridor_k=corridor_k,
+            radii=radii,
+            corridor_bins=corridor_bins,
+        )
+        rows.append(
+            np.concatenate(
+                [tx_pos, rx_pos, np.zeros(4, dtype=np.float32), scene_features]
+            ).astype(np.float32)
+        )
+    values = np.stack(rows, axis=0)
+    mean = values.mean(axis=0)
+    std = values.std(axis=0)
+    std[std < 1e-6] = 1.0
+    standardized = ((values - mean) / std).astype(np.float32)
+    return [torch.from_numpy(row) for row in standardized]
 
 
 def load_or_build_contextual_features(scenario, base_train, base_val, scene_bank, args, config):
@@ -257,12 +369,18 @@ def load_or_build_contextual_features(scenario, base_train, base_val, scene_bank
     """
     cache_path = None
     if args.contextual_cache_dir:
-        cache_name = (
-            f"{scenario}_{Path(args.pretrained_checkpoint).stem}"
-            f"_k{args.n_clusters}_nk{args.nearest_k}_ck{args.corridor_k}"
-            f"_cb{args.corridor_bins}_mat{int(args.use_material_features)}"
-            f"_pca{args.embedding_pca_variance:g}_fit{args.embedding_pca_fit_sample_size}"
-            f"_seed{args.selection_seed}.npz"
+        cache_name = contextual_cache_name(
+            scenario,
+            args.pretrained_checkpoint,
+            n_clusters=args.n_clusters,
+            nearest_k=args.nearest_k,
+            corridor_k=args.corridor_k,
+            corridor_bins=args.corridor_bins,
+            use_material_features=args.use_material_features,
+            pca_variance=args.embedding_pca_variance,
+            pca_fit_sample_size=args.embedding_pca_fit_sample_size,
+            seed=args.selection_seed,
+            selection_codebook=args.selection_codebook,
         )
         cache_path = Path(args.contextual_cache_dir) / cache_name
         if cache_path.exists():
@@ -275,24 +393,39 @@ def load_or_build_contextual_features(scenario, base_train, base_val, scene_bank
                 return features, metadata
             print("Contextual selection: cache size mismatch; rebuilding.", flush=True)
 
-    # The selection experiment assumes a target codebook is available.
-    # We instantiate that assumption using all candidate first-path
-    # targets, only for constructing the contextual selection prompts.
-    # Training still rebuilds its codebook from the selected subset.
-    print(
-        "Contextual selection: constructing the assumed available "
-        "candidate-pool codebook and standardized prompts...",
-        flush=True,
-    )
-    contextual_prompts, _, _, _ = build_first_step_assignments_with_corridor(
-        base_train,
-        base_val,
-        scene_bank,
-        n_clusters=min(args.n_clusters, len(base_train)),
-        nearest_k=args.nearest_k,
-        corridor_k=args.corridor_k,
-        corridor_bins=args.corridor_bins,
-    )
+    if args.selection_codebook == "neutral":
+        # Strictly label-free: no first-path targets enter the prompts.
+        print(
+            "Contextual selection: constructing label-free neutral-codebook "
+            "standardized prompts...",
+            flush=True,
+        )
+        contextual_prompts = build_label_free_selection_prompts(
+            base_train,
+            scene_bank,
+            nearest_k=args.nearest_k,
+            corridor_k=args.corridor_k,
+            corridor_bins=args.corridor_bins,
+        )
+    else:
+        # The selection experiment assumes a target codebook is available.
+        # We instantiate that assumption using all candidate first-path
+        # targets, only for constructing the contextual selection prompts.
+        # Training still rebuilds its codebook from the selected subset.
+        print(
+            "Contextual selection: constructing the assumed available "
+            "candidate-pool codebook and standardized prompts...",
+            flush=True,
+        )
+        contextual_prompts, _, _, _ = build_first_step_assignments_with_corridor(
+            base_train,
+            base_val,
+            scene_bank,
+            n_clusters=min(args.n_clusters, len(base_train)),
+            nearest_k=args.nearest_k,
+            corridor_k=args.corridor_k,
+            corridor_bins=args.corridor_bins,
+        )
     print(
         f"Contextual selection: extracting {len(contextual_prompts):,} "
         "pretrained SOS embeddings...",
@@ -315,6 +448,7 @@ def load_or_build_contextual_features(scenario, base_train, base_val, scene_bank
         seed=args.selection_seed,
     )
     del raw_contextual_features
+    metadata["selection_codebook"] = args.selection_codebook
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = cache_path.with_name(cache_path.stem + f".tmp{os.getpid()}.npz")
@@ -355,6 +489,9 @@ def build_single_scenario_datasets(scenario, args, config):
     selection_metadata = {"candidate_split_seed": int(base_train.seed), "candidate_train_ratio": 0.8}
 
     scene_bank = SceneFeatureBank.from_dataset(dataset, use_material_features=args.use_material_features)
+    if args.voronoi_weighting and args.selection_strategy not in CONTEXTUAL_STRATEGIES:
+        raise ValueError("--voronoi-weighting requires a contextual selection strategy")
+    voronoi_counts = None
     if args.selection_strategy != "full":
         budget = resolve_budget(candidate_count, args.budget_fraction, args.budget_count)
         receiver_positions = np.asarray(base_train.dataset_filtered["rx_pos"], dtype=np.float32)
@@ -379,6 +516,8 @@ def build_single_scenario_datasets(scenario, args, config):
                     "selection_codebook_assumption": (
                         "available_target_codebook_instantiated_from_all_candidate_"
                         "first_path_targets"
+                        if args.selection_codebook == "oracle"
+                        else "neutral_label_free_codebook_dims_fixed_at_standardized_zero"
                     ),
                     "selection_prompt_standardizer_source": "all_candidate_pool",
                     "finetuning_codebook_source": "selected_labeled_subset",
@@ -405,6 +544,26 @@ def build_single_scenario_datasets(scenario, args, config):
             hybrid_alpha=args.hybrid_alpha,
         )
         selection_metadata.update(strategy_metadata)
+        if args.voronoi_weighting:
+            voronoi_counts = voronoi_cell_sizes(
+                contextual_features, selected_indices, transmitter_positions
+            )
+            weights = voronoi_counts / voronoi_counts.sum()
+            selection_metadata.update(
+                {
+                    "voronoi_weighting": "resample_proportional_to_contextual_cell_size",
+                    "voronoi_cell_sizes": [int(c) for c in voronoi_counts],
+                    "voronoi_effective_sample_size": float(1.0 / np.sum(weights ** 2)),
+                    "voronoi_max_cell": int(voronoi_counts.max()),
+                    "voronoi_min_cell": int(voronoi_counts.min()),
+                }
+            )
+            print(
+                f"Voronoi weighting: cell sizes min={voronoi_counts.min()} "
+                f"median={np.median(voronoi_counts):.0f} max={voronoi_counts.max()}, "
+                f"effective sample size={1.0 / np.sum(weights ** 2):.1f}/{len(weights)}",
+                flush=True,
+            )
         selection_metadata.update(
             {
                 "nearest_k": int(args.nearest_k),
@@ -447,7 +606,16 @@ def build_single_scenario_datasets(scenario, args, config):
     prompt_dim = int(train_aug_prompts[0].numel())
     train_data = FirstStepResidualDataset(base_train, train_aug_prompts, train_baselines)
     val_data = FirstStepResidualDataset(base_val, val_aug_prompts, val_baselines)
-    train_loader = DataLoader(train_data, batch_size=config["BATCH_SIZE"], shuffle=True, collate_fn=train_data.collate_fn)
+    if voronoi_counts is not None:
+        # Importance resampling: E[loss] equals the Voronoi-weighted loss.
+        sampler = WeightedRandomSampler(
+            weights=torch.as_tensor(voronoi_counts, dtype=torch.double),
+            num_samples=len(train_data),
+            replacement=True,
+        )
+        train_loader = DataLoader(train_data, batch_size=config["BATCH_SIZE"], sampler=sampler, collate_fn=train_data.collate_fn)
+    else:
+        train_loader = DataLoader(train_data, batch_size=config["BATCH_SIZE"], shuffle=True, collate_fn=train_data.collate_fn)
     val_loader = DataLoader(val_data, batch_size=config["BATCH_SIZE"], shuffle=False, collate_fn=val_data.collate_fn)
     selection_info = {
         "selection_strategy": args.selection_strategy,
@@ -458,6 +626,13 @@ def build_single_scenario_datasets(scenario, args, config):
         "selection_manifest": str(selection_manifest) if selection_manifest is not None else None,
         "dopt_lambda": args.dopt_lambda if args.selection_strategy in ("contextual_d_optimal", "contextual_hybrid") else None,
         "hybrid_alpha": args.hybrid_alpha if args.selection_strategy == "contextual_hybrid" else None,
+        "selection_codebook": args.selection_codebook if args.selection_strategy in CONTEXTUAL_STRATEGIES else None,
+        "voronoi_weighting": bool(args.voronoi_weighting),
+        "voronoi_effective_sample_size": (
+            float(voronoi_counts.sum() ** 2 / np.sum(voronoi_counts.astype(np.float64) ** 2))
+            if voronoi_counts is not None
+            else None
+        ),
     }
     return base_train, train_data, val_data, train_loader, val_loader, prompt_dim, selection_info
 
@@ -467,6 +642,10 @@ def run_scenario(args):
         raise FileNotFoundError(f"Pretrained checkpoint not found: {args.pretrained_checkpoint}")
 
     dm.config.set("scenarios_folder", os.path.abspath(args.data_dir))
+    train_seed = args.selection_seed if args.train_seed is None else args.train_seed
+    random.seed(train_seed)
+    np.random.seed(train_seed)
+    torch.manual_seed(train_seed)
     scenario = args.scenario
     if args.selection_strategy == "full":
         budget_tag = "all"
@@ -494,7 +673,9 @@ def run_scenario(args):
         "TARGET_NOISE_PROB": args.noise_prob,
         "TARGET_NOISE_PARAMS": None,
         "frozen_backbone_eval": args.finetune_scope == "heads",
-        "checkpoint_interval": 10 if args.finetune_scope == "heads" else 1,
+        "checkpoint_interval": args.checkpoint_interval
+        if args.checkpoint_interval is not None
+        else (10 if args.finetune_scope == "heads" else 1),
     }
 
     base_train, train_data, val_data, train_loader, val_loader, prompt_dim, selection_info = build_single_scenario_datasets(
@@ -566,7 +747,33 @@ def run_scenario(args):
         _, best_loss_for_eval = load_best_checkpoint(model, finetuned_checkpoint_path)
         checkpoint_used_for_eval = finetuned_checkpoint_path
 
-    results = evaluate_model(model, val_loader)
+    per_sample = {}
+    results = evaluate_model(model, val_loader, per_sample=per_sample)
+    los = np.asarray(val_data.base_dataset.dataset_filtered["los"], dtype=np.int64)[
+        : len(per_sample["power_mae"])
+    ]
+    nlos_mask = los == 0
+    los_mask = los == 1
+
+    def _masked_mean(values, mask):
+        return float(values[mask].mean()) if mask.any() else float("nan")
+
+    tail_metrics = {
+        "power_mae_p95": float(np.quantile(per_sample["power_mae"], 0.95)),
+        "power_mae_p99": float(np.quantile(per_sample["power_mae"], 0.99)),
+        "delay_mae_p95": float(np.quantile(per_sample["delay_mae"], 0.95)),
+        "power_mae_nlos": _masked_mean(per_sample["power_mae"], nlos_mask),
+        "power_mae_los": _masked_mean(per_sample["power_mae"], los_mask),
+        "delay_mae_nlos": _masked_mean(per_sample["delay_mae"], nlos_mask),
+        "delay_mae_los": _masked_mean(per_sample["delay_mae"], los_mask),
+        "nlos_eval_fraction": float(nlos_mask.mean()),
+        "train_seed": int(train_seed),
+    }
+    if args.per_sample_dir:
+        os.makedirs(args.per_sample_dir, exist_ok=True)
+        per_sample_path = os.path.join(args.per_sample_dir, f"{experiment_suffix}.npz")
+        np.savez_compressed(per_sample_path, los=los, **per_sample)
+        tail_metrics["per_sample_file"] = per_sample_path
     (
         avg_delay,
         std_delay,
@@ -660,6 +867,7 @@ def run_scenario(args):
         "path_length_mae": avg_path_length_mae,
         "path_length_mae_std": std_path_length_mae,
         "best_val_loss": best_loss_for_eval.item() if hasattr(best_loss_for_eval, "item") else best_loss_for_eval,
+        **tail_metrics,
     }
 
     csv_parent = os.path.dirname(os.path.abspath(args.csv_log_file))
