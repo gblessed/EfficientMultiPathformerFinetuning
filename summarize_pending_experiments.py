@@ -115,7 +115,7 @@ def plot_budget_curve(summary: pd.DataFrame, full: dict | None, path: Path):
                         solid_capstyle="round", solid_joinstyle="round")
         if full is not None:
             ax.axhline(full[metric], color=muted, lw=0.8, zorder=2)
-            ax.annotate(f"All {CANDIDATES:,} links (head-only, seed 0)", xy=(0.0, full[metric]),
+            ax.annotate(f"All {CANDIDATES:,} links", xy=(0.0, full[metric]),
                         xycoords=("axes fraction", "data"), xytext=(3, 2), textcoords="offset points",
                         ha="left", va="bottom",
                         fontsize=6, color=muted)
